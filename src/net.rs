@@ -42,7 +42,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::net::SocketAddr;
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -55,12 +55,20 @@ use tokio_rustls::rustls::client::{Resumption, WebPkiServerVerifier};
 use tokio_rustls::rustls::{ClientConfig, HandshakeKind, RootCertStore};
 use tokio_rustls::TlsConnector;
 
-static CRYPTO: Once = Once::new();
+pub(crate) fn crypto_provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<tokio_rustls::rustls::crypto::CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| {
+            #[allow(deprecated)]
+            let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+            let _ = provider.clone().install_default();
+            Arc::new(provider)
+        })
+        .clone()
+}
 
-fn ensure_crypto_provider() {
-    CRYPTO.call_once(|| {
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-    });
+pub(crate) fn ensure_crypto_provider() {
+    let _ = crypto_provider();
 }
 
 /// Addresses to try, plus the names the rest of the stack needs.
@@ -945,8 +953,10 @@ fn build_tls_connector(
     alpn: Vec<Vec<u8>>,
     skip_verify: bool,
 ) -> Result<(TlsConnector, ServerName<'static>)> {
-    ensure_crypto_provider();
-    let builder = ClientConfig::builder().with_root_certificates(root_store());
+    let builder = ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Rustls { source: e })?
+        .with_root_certificates(root_store());
     let mut config = builder.with_no_client_auth();
     if skip_verify {
         config
@@ -1009,12 +1019,14 @@ pub(crate) async fn tls_handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    ensure_crypto_provider();
     // Fetched and built before the clock starts: loading roots, parsing mTLS
     // PEMs, constructing the verifier/connector, and validating the SNI name
     // are not part of the network handshake.
     let roots = root_store();
-    let builder = ClientConfig::builder().with_root_certificates(roots.clone());
+    let builder = ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Rustls { source: e })?
+        .with_root_certificates(roots.clone());
     let mut config = client_auth(
         builder,
         http_req.client_cert.as_deref(),
@@ -1027,7 +1039,7 @@ where
             .set_certificate_verifier(Arc::new(SkipVerifier));
         None
     } else {
-        let inner = WebPkiServerVerifier::builder(roots)
+        let inner = WebPkiServerVerifier::builder_with_provider(roots, crypto_provider())
             .build()
             .map_err(|e| Error::Common {
                 category: "tls".to_string(),
@@ -1115,8 +1127,10 @@ fn quic_client_config(
     http_req: &HttpRequest,
     roots: Arc<RootCertStore>,
 ) -> Result<quinn::ClientConfig> {
-    ensure_crypto_provider();
-    let builder = ClientConfig::builder().with_root_certificates(roots);
+    let builder = ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Rustls { source: e })?
+        .with_root_certificates(roots);
     let mut config = client_auth(
         builder,
         http_req.client_cert.as_deref(),
@@ -1506,12 +1520,14 @@ mod tests {
     }
 
     fn test_tls_server_config(alpn: &[&str]) -> (Arc<tokio_rustls::rustls::ServerConfig>, String) {
-        ensure_crypto_provider();
         let (chain, key, key_pem) = test_cert();
-        let mut config = tokio_rustls::rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(chain, key)
-            .expect("test server config");
+        let mut config =
+            tokio_rustls::rustls::ServerConfig::builder_with_provider(crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("protocol versions")
+                .with_no_client_auth()
+                .with_single_cert(chain, key)
+                .expect("test server config");
         config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
         (Arc::new(config), key_pem)
     }

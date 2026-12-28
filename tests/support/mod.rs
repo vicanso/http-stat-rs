@@ -51,11 +51,23 @@ pub const BINARY: &[u8] = &[0xff, 0xfe, 0x00, 0x01, 0x80, 0x7f];
 /// Hostnames under this suffix resolve to 127.0.0.1 on the test resolvers.
 pub const RESOLVABLE: &str = "origin.test";
 
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| {
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            let _ = provider.clone().install_default();
+            Arc::new(provider)
+        })
+        .clone()
+}
+
 /// The runtime every test server runs on.
 pub fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crypto_provider();
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -83,8 +95,9 @@ pub struct TestCa {
 
 impl TestCa {
     pub fn server_config(&self, alpn: &[&str]) -> Arc<rustls::ServerConfig> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut config = rustls::ServerConfig::builder()
+        let mut config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
             .with_no_client_auth()
             .with_single_cert(self.chain.clone(), self.key.clone_key())
             .expect("server certificate");

@@ -20,8 +20,8 @@ use super::error::{Error, Result};
 use super::finish_with_error;
 use super::grpc::{self, grpc_request};
 use super::net::{
-    capture_quic_certs, dns_resolve, preload_roots, quic_connect, resolve_proxy, tcp_connect,
-    tls_connect_stream, tls_handshake, QuicConnect,
+    capture_quic_certs, dns_resolve, ensure_crypto_provider, preload_roots, quic_connect,
+    resolve_proxy, tcp_connect, tls_connect_stream, tls_handshake, QuicConnect,
 };
 use super::proxy::{basic_auth_header, http_connect, socks5_connect, ProxyConfig, ProxyKind};
 use super::quic_info::QuicInfo;
@@ -39,7 +39,7 @@ use hyper_util::rt::TokioIo;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use std::time::Instant;
@@ -450,14 +450,6 @@ fn finalize_body(
 
 fn phase_timeout(req: &HttpRequest) -> Duration {
     req.request_limit()
-}
-
-static INIT: Once = Once::new();
-
-fn ensure_crypto_provider() {
-    INIT.call_once(|| {
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-    });
 }
 
 async fn send_http1_request(

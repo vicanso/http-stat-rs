@@ -764,10 +764,7 @@ impl HttpStat {
         let Some(status) = &self.status else {
             return false;
         };
-        if status.as_u16() >= 400 {
-            return false;
-        }
-        true
+        status.as_u16() < 400
     }
 
     /// Render a waterfall bar chart to `f`.
