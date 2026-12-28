@@ -893,11 +893,87 @@ async fn handle_output(body: Option<Bytes>, output: Option<String>) {
     }
 }
 
-/// Parse a humantime duration (e.g. `5s`, `1m30s`), exiting with a clear
+/// Parse a human-readable duration (e.g. `5s`, `300ms`, `1m30s`, `0.5s`).
+fn parse_duration_str(value: &str) -> Result<std::time::Duration, String> {
+    let mut rest = value.trim();
+    if rest.is_empty() {
+        return Err("empty duration".to_string());
+    }
+    let mut total_ns: u128 = 0;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        let int_end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if int_end == 0 {
+            return Err(format!("expected number near '{rest}'"));
+        }
+        let int_part: u128 = rest[..int_end]
+            .parse()
+            .map_err(|_| "duration overflow".to_string())?;
+        rest = &rest[int_end..];
+
+        let mut frac_num: u128 = 0;
+        let mut frac_den: u128 = 1;
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            let frac_end = after_dot
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(after_dot.len());
+            if frac_end == 0 {
+                return Err("expected fractional digits after '.'".to_string());
+            }
+            for b in after_dot[..frac_end].bytes().take(15) {
+                frac_num = frac_num * 10 + u128::from(b - b'0');
+                frac_den *= 10;
+            }
+            rest = &after_dot[frac_end..];
+        }
+
+        let unit_end = rest
+            .find(|c: char| c.is_ascii_digit() || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let unit = &rest[..unit_end];
+        if unit.is_empty() {
+            return Err("missing time unit".to_string());
+        }
+        rest = &rest[unit_end..];
+
+        let unit_ns: u128 = match unit {
+            "µs" | "μs" => 1_000,
+            _ => match unit.to_ascii_lowercase().as_str() {
+                "ns" | "nsec" | "nsecs" | "nanosecond" | "nanoseconds" => 1,
+                "us" | "usec" | "usecs" | "microsecond" | "microseconds" => 1_000,
+                "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => 1_000_000,
+                "s" | "sec" | "secs" | "second" | "seconds" => 1_000_000_000,
+                "m" | "min" | "mins" | "minute" | "minutes" => 60 * 1_000_000_000,
+                "h" | "hr" | "hrs" | "hour" | "hours" => 3_600 * 1_000_000_000,
+                "d" | "day" | "days" => 86_400 * 1_000_000_000,
+                _ => return Err(format!("unknown time unit '{unit}'")),
+            },
+        };
+
+        let whole_ns = int_part
+            .checked_mul(unit_ns)
+            .ok_or_else(|| "duration overflow".to_string())?;
+        let frac_ns = (unit_ns * frac_num) / frac_den;
+        let seg_ns = whole_ns
+            .checked_add(frac_ns)
+            .ok_or_else(|| "duration overflow".to_string())?;
+        total_ns = total_ns
+            .checked_add(seg_ns)
+            .ok_or_else(|| "duration overflow".to_string())?;
+    }
+    let secs =
+        u64::try_from(total_ns / 1_000_000_000).map_err(|_| "duration overflow".to_string())?;
+    let nanos = (total_ns % 1_000_000_000) as u32;
+    Ok(std::time::Duration::new(secs, nanos))
+}
+
+/// Parse a duration string (e.g. `5s`, `1m30s`), exiting with a clear
 /// message on a malformed value. `name` is the flag name for the error text.
 fn parse_dur(name: &str, value: &str) -> std::time::Duration {
-    match value.parse::<humantime::Duration>() {
-        Ok(d) => d.into(),
+    match parse_duration_str(value) {
+        Ok(d) => d,
         Err(e) => {
             eprintln!("httpstat: invalid {name} '{value}': {e}");
             std::process::exit(1);
@@ -2796,5 +2872,45 @@ mod tests {
         );
         assert_eq!(resolve_max_filesize(Some("0")), None);
         assert_eq!(resolve_max_filesize(Some("10MB")), Some(10_000_000));
+    }
+
+    #[test]
+    fn parse_duration_str_supports_single_compound_and_fractional() {
+        use std::time::Duration;
+        assert_eq!(parse_duration_str("5s"), Ok(Duration::from_secs(5)));
+        assert_eq!(parse_duration_str("300ms"), Ok(Duration::from_millis(300)));
+        assert_eq!(parse_duration_str("100us"), Ok(Duration::from_micros(100)));
+        assert_eq!(parse_duration_str("50µs"), Ok(Duration::from_micros(50)));
+        assert_eq!(parse_duration_str("50μs"), Ok(Duration::from_micros(50)));
+        assert_eq!(parse_duration_str("250ns"), Ok(Duration::from_nanos(250)));
+        assert_eq!(parse_duration_str("2m"), Ok(Duration::from_secs(120)));
+        assert_eq!(parse_duration_str("1h"), Ok(Duration::from_secs(3600)));
+        assert_eq!(parse_duration_str("1d"), Ok(Duration::from_secs(86400)));
+        assert_eq!(parse_duration_str("1m30s"), Ok(Duration::from_secs(90)));
+        assert_eq!(
+            parse_duration_str(" 1m 30s 500ms "),
+            Ok(Duration::from_millis(90_500))
+        );
+        assert_eq!(parse_duration_str("0.5s"), Ok(Duration::from_millis(500)));
+        assert_eq!(
+            parse_duration_str("1.25ms"),
+            Ok(Duration::from_micros(1250))
+        );
+    }
+
+    #[test]
+    fn parse_duration_str_rejects_invalid_inputs() {
+        for bad in [
+            "",
+            "   ",
+            "5",
+            "10foo",
+            "1.s",
+            "1.5.2s",
+            ".5s",
+            "999999999999999999999999d",
+        ] {
+            assert!(parse_duration_str(bad).is_err(), "expected err for {bad:?}");
+        }
     }
 }
