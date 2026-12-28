@@ -38,7 +38,7 @@ use http_body_util::BodyExt;
 #[cfg(feature = "doh")]
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::net::SocketAddr;
@@ -360,7 +360,6 @@ pub(crate) async fn dns_resolve(req: &HttpRequest, stat: &mut HttpStat) -> Resul
     // A real resolver runs from here on.
     stat.dns_attempted = true;
 
-    let provider = TokioRuntimeProvider::default();
     let mut server_config: Option<ResolverConfig> = None;
     #[cfg(feature = "doh")]
     let mut secure: Option<SecureDns> = None;
@@ -422,23 +421,13 @@ pub(crate) async fn dns_resolve(req: &HttpRequest, stat: &mut HttpStat) -> Resul
     }
 
     let dns_timeout = req.dns_limit();
-    let dns_start = Instant::now();
 
     #[cfg(feature = "doh")]
     if let Some(dns) = secure {
-        return resolve_secure(
-            req,
-            stat,
-            host,
-            lookup_host,
-            port,
-            dns,
-            dns_timeout,
-            dns_start,
-        )
-        .await;
+        return resolve_secure(req, stat, host, lookup_host, port, dns, dns_timeout).await;
     }
 
+    let provider = TokioRuntimeProvider::default();
     let mut builder = if let Some(config) = server_config {
         TokioResolver::builder_with_config(config, provider)
     } else {
@@ -454,18 +443,28 @@ pub(crate) async fn dns_resolve(req: &HttpRequest, stat: &mut HttpStat) -> Resul
     }
 
     let resolver = builder.build().map_err(|e| Error::Resolve { source: e })?;
-    let lookup = timeout(dns_timeout, resolver.lookup_ip(&lookup_host))
+    let (ips, until) = resolve_with_tokio(&resolver, &lookup_host, dns_timeout, stat).await?;
+    finish_lookup(req, stat, host, lookup_host, port, ips, until)
+}
+
+async fn resolve_with_tokio(
+    resolver: &TokioResolver,
+    lookup_host: &str,
+    dns_timeout: Duration,
+    stat: &mut HttpStat,
+) -> Result<(Vec<IpAddr>, Instant)> {
+    let dns_start = Instant::now();
+    let lookup = timeout(dns_timeout, resolver.lookup_ip(lookup_host))
         .await
         .map_err(|e| Error::Timeout { source: e })?
         .map_err(|e| Error::Resolve { source: e })?;
     stat.dns_lookup = Some(dns_start.elapsed());
     let until = lookup.valid_until();
     let ips: Vec<IpAddr> = lookup.iter().collect();
-    finish_lookup(req, stat, host, lookup_host, port, ips, until)
+    Ok((ips, until))
 }
 
 #[cfg(feature = "doh")]
-#[allow(clippy::too_many_arguments)]
 async fn resolve_secure(
     req: &HttpRequest,
     stat: &mut HttpStat,
@@ -474,38 +473,61 @@ async fn resolve_secure(
     port: u16,
     dns: SecureDns,
     dns_timeout: Duration,
-    dns_start: Instant,
 ) -> Result<Resolved> {
+    // Evaluate `--connect-to` pinning, TLS connector, ServerName, and DNS wire
+    // queries before starting the resolver timer.
+    // `--connect-to` naming the resolver pins the address to dial, as it
+    // does for the origin: the certificate is still checked against
+    // `dns.host`.
+    let pinned = req
+        .connect_to
+        .iter()
+        .filter_map(|s| ConnectTo::parse(s))
+        .find(|ct| ct.names(&dns.host, dns.port));
+    enum DialTarget<'a> {
+        Host(&'a str, u16),
+        Ip(IpAddr, u16),
+    }
+    let dial_target = match (&pinned, dns.ip) {
+        (Some(ct), _) => {
+            let host = if ct.dst_host.is_empty() {
+                dns.host.as_str()
+            } else {
+                ct.dst_host.as_str()
+            };
+            DialTarget::Host(host, ct.dst_port.unwrap_or(dns.port))
+        }
+        (None, Some(ip)) => DialTarget::Ip(ip, dns.port),
+        (None, None) => DialTarget::Host(dns.host.as_str(), dns.port),
+    };
+    let alpn = if dns.dot {
+        vec![b"dot".to_vec()]
+    } else {
+        // RFC 8484 recommends HTTP/2, and some resolvers speak nothing
+        // else.
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    };
+    let (connector, server_name) = build_tls_connector(&dns.host, alpn, req.skip_verify)?;
+    let authority = dns.authority();
+    let qtypes: Vec<u16> = match req.ip_version {
+        Some(4) => vec![QTYPE_A],
+        Some(6) => vec![QTYPE_AAAA],
+        _ => vec![QTYPE_A, QTYPE_AAAA],
+    };
+    let queries: Vec<Vec<u8>> = qtypes
+        .into_iter()
+        .enumerate()
+        .map(|(i, qtype)| encode_query((i as u16) + 1, &lookup_host, qtype))
+        .collect();
+
+    let dns_start = Instant::now();
     let work = async {
-        // `--connect-to` naming the resolver pins the address to dial, as it
-        // does for the origin: the certificate is still checked against
-        // `dns.host`.
-        let pinned = req
-            .connect_to
-            .iter()
-            .filter_map(|s| ConnectTo::parse(s))
-            .find(|ct| ct.names(&dns.host, dns.port));
-        let tcp = match (pinned, dns.ip) {
-            (Some(ct), _) => {
-                let host = if ct.dst_host.is_empty() {
-                    dns.host.as_str()
-                } else {
-                    ct.dst_host.as_str()
-                };
-                TcpStream::connect((host, ct.dst_port.unwrap_or(dns.port))).await
-            }
-            (None, Some(ip)) => TcpStream::connect((ip, dns.port)).await,
-            (None, None) => TcpStream::connect((dns.host.as_str(), dns.port)).await,
+        let tcp = match dial_target {
+            DialTarget::Host(host, port) => TcpStream::connect((host, port)).await,
+            DialTarget::Ip(ip, port) => TcpStream::connect((ip, port)).await,
         }
         .map_err(|e| Error::Io { source: e })?;
-        let alpn = if dns.dot {
-            vec![b"dot".to_vec()]
-        } else {
-            // RFC 8484 recommends HTTP/2, and some resolvers speak nothing
-            // else.
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-        };
-        let tls = tls_connect_stream(&dns.host, tcp, alpn, req.skip_verify, None).await?;
+        let tls = tls_connect_with(connector, server_name, tcp, None).await?;
         let connect_at = dns_start.elapsed();
         let mut transport = if dns.dot {
             SecureTransport::Dot(tls)
@@ -522,17 +544,6 @@ async fn resolve_secure(
         } else {
             SecureTransport::Doh1(tls)
         };
-        let authority = dns.authority();
-        let qtypes: Vec<u16> = match req.ip_version {
-            Some(4) => vec![QTYPE_A],
-            Some(6) => vec![QTYPE_AAAA],
-            _ => vec![QTYPE_A, QTYPE_AAAA],
-        };
-        let queries: Vec<Vec<u8>> = qtypes
-            .into_iter()
-            .enumerate()
-            .map(|(i, qtype)| encode_query((i as u16) + 1, &lookup_host, qtype))
-            .collect();
         let mut answers = Vec::with_capacity(queries.len());
         match &mut transport {
             // HTTP/2 multiplexes, so every record type is asked for at once
@@ -876,18 +887,11 @@ fn client_auth(
     }
 }
 
-/// TLS to a proxy or a DoH/DoT server. Does not write origin certificate
-/// fields into `stat`.
-pub(crate) async fn tls_connect_stream<S>(
+fn build_tls_connector(
     host: &str,
-    stream: S,
     alpn: Vec<Vec<u8>>,
     skip_verify: bool,
-    tls_timeout: Option<Duration>,
-) -> Result<TlsStream<S>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+) -> Result<(TlsConnector, ServerName<'static>)> {
     ensure_crypto_provider();
     let builder = ClientConfig::builder().with_root_certificates(root_store());
     let mut config = builder.with_no_client_auth();
@@ -902,6 +906,18 @@ where
         .to_string()
         .try_into()
         .map_err(|e| Error::InvalidDnsName { source: e })?;
+    Ok((connector, name))
+}
+
+async fn tls_connect_with<S>(
+    connector: TlsConnector,
+    name: ServerName<'static>,
+    stream: S,
+    tls_timeout: Option<Duration>,
+) -> Result<TlsStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let handshake = connector.connect(name, stream);
     let tls = if let Some(limit) = tls_timeout {
         timeout(limit, handshake)
@@ -912,6 +928,22 @@ where
     }
     .map_err(|e| Error::Io { source: e })?;
     Ok(tls)
+}
+
+/// TLS to a proxy or a DoH/DoT server. Does not write origin certificate
+/// fields into `stat`.
+pub(crate) async fn tls_connect_stream<S>(
+    host: &str,
+    stream: S,
+    alpn: Vec<Vec<u8>>,
+    skip_verify: bool,
+    tls_timeout: Option<Duration>,
+) -> Result<TlsStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (connector, name) = build_tls_connector(host, alpn, skip_verify)?;
+    tls_connect_with(connector, name, stream, tls_timeout).await
 }
 
 // Perform TLS handshake
@@ -925,10 +957,10 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     ensure_crypto_provider();
-    // Fetched before the clock starts: reading the trust store is not part
-    // of the handshake.
+    // Fetched and built before the clock starts: loading roots, parsing mTLS
+    // PEMs, constructing the verifier/connector, and validating the SNI name
+    // are not part of the network handshake.
     let roots = root_store();
-    let tls_start = Instant::now();
     let builder = ClientConfig::builder().with_root_certificates(roots.clone());
     let mut config = client_auth(
         builder,
@@ -967,18 +999,15 @@ where
         .collect();
 
     let connector = TlsConnector::from(Arc::new(config));
-    let tls_stream = timeout(
-        http_req.tls_limit(),
-        connector.connect(
-            host.clone()
-                .try_into()
-                .map_err(|e| Error::InvalidDnsName { source: e })?,
-            tcp_stream,
-        ),
-    )
-    .await
-    .map_err(|e| Error::Timeout { source: e })?
-    .map_err(|e| Error::Io { source: e })?;
+    let server_name: ServerName<'_> = host
+        .try_into()
+        .map_err(|e| Error::InvalidDnsName { source: e })?;
+    let tls_limit = http_req.tls_limit();
+    let tls_start = Instant::now();
+    let tls_stream = timeout(tls_limit, connector.connect(server_name, tcp_stream))
+        .await
+        .map_err(|e| Error::Timeout { source: e })?
+        .map_err(|e| Error::Io { source: e })?;
     stat.tls_handshake = Some(tls_start.elapsed());
 
     let (_, session) = tls_stream.get_ref();
@@ -1105,26 +1134,30 @@ async fn finish_quic(
     Ok((addr, conn))
 }
 
+fn bind_quic_endpoints(
+    addrs: &[SocketAddr],
+    bind: Option<IpAddr>,
+    config: quinn::ClientConfig,
+) -> Result<(Option<quinn::Endpoint>, Option<quinn::Endpoint>)> {
+    let need_v4 = addrs.iter().any(|a| a.is_ipv4());
+    let need_v6 = addrs.iter().any(|a| a.is_ipv6());
+    match (need_v4, need_v6) {
+        (true, true) => Ok((
+            Some(bind_endpoint(false, bind, config.clone())?),
+            Some(bind_endpoint(true, bind, config)?),
+        )),
+        (true, false) => Ok((Some(bind_endpoint(false, bind, config)?), None)),
+        (false, true) => Ok((None, Some(bind_endpoint(true, bind, config)?))),
+        (false, false) => Ok((None, None)),
+    }
+}
+
 async fn race_quic(
     host: &str,
     addrs: Vec<SocketAddr>,
-    config: quinn::ClientConfig,
-    bind: Option<IpAddr>,
+    ep4: Option<quinn::Endpoint>,
+    ep6: Option<quinn::Endpoint>,
 ) -> Result<(quinn::Endpoint, quinn::Connection, SocketAddr)> {
-    let addrs = happy::interleave(addrs);
-    let need_v4 = addrs.iter().any(|a| a.is_ipv4());
-    let need_v6 = addrs.iter().any(|a| a.is_ipv6());
-    let ep4 = if need_v4 {
-        Some(bind_endpoint(false, bind, config.clone())?)
-    } else {
-        None
-    };
-    let ep6 = if need_v6 {
-        Some(bind_endpoint(true, bind, config)?)
-    } else {
-        None
-    };
-
     let mut pending: VecDeque<SocketAddr> = addrs.into();
     let mut inflight = FuturesUnordered::new();
     let first = pending.pop_front().ok_or(Error::Common {
@@ -1191,10 +1224,10 @@ pub(crate) async fn quic_connect(
     http_req: &HttpRequest,
     stat: &mut HttpStat,
 ) -> Result<QuicConnect> {
-    // Fetched before the clock starts: reading the trust store is not part
-    // of the connection.
+    // Fetched and prepared before the clock starts: reading the trust store,
+    // building the QUIC config, and binding local UDP sockets are not part
+    // of the QUIC packet handshake.
     let roots = root_store();
-    let quic_start = Instant::now();
     let overall = http_req.quic_limit();
     let addrs = filter_bind(addrs, http_req.bind_addr);
     if addrs.is_empty() {
@@ -1204,13 +1237,20 @@ pub(crate) async fn quic_connect(
         });
     }
     let config = quic_client_config(http_req, roots)?;
+    let addrs = happy::interleave(addrs);
+    let (ep4, ep6) = bind_quic_endpoints(&addrs, http_req.bind_addr, config)?;
     // QUIC is always TLS 1.3. Same spelling as a TCP connection reports.
     stat.tls = Some(format_tls_protocol("TLSv1_3"));
     stat.alpn = Some(ALPN_HTTP3.to_string());
 
+    let quic_start = Instant::now();
     let connected = if addrs.len() == 1 {
         let addr = addrs[0];
-        let endpoint = bind_endpoint(addr.is_ipv6(), http_req.bind_addr, config)?;
+        let endpoint = if addr.is_ipv6() {
+            ep6.expect("v6 endpoint")
+        } else {
+            ep4.expect("v4 endpoint")
+        };
         let connecting = start_quic(&endpoint, addr, &host)?;
         match connecting.into_0rtt() {
             Ok((conn, accepted)) => {
@@ -1233,10 +1273,9 @@ pub(crate) async fn quic_connect(
             }
         }
     } else {
-        let (endpoint, conn, addr) =
-            timeout(overall, race_quic(&host, addrs, config, http_req.bind_addr))
-                .await
-                .map_err(|e| Error::Timeout { source: e })??;
+        let (endpoint, conn, addr) = timeout(overall, race_quic(&host, addrs, ep4, ep6))
+            .await
+            .map_err(|e| Error::Timeout { source: e })??;
         (endpoint, conn, addr, false)
     };
 
@@ -1397,5 +1436,414 @@ mod tests {
         ] {
             assert_eq!(SecureDns::parse(server), None, "{server}");
         }
+    }
+
+    fn test_cert() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, String) {
+        let key = rcgen::KeyPair::generate().expect("test key");
+        let mut params =
+            rcgen::CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+                .expect("test cert params");
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "localhost");
+        let cert = params.self_signed(&key).expect("self-signed test cert");
+        let key_pem = key.serialize_pem();
+        let key_der = PrivateKeyDer::try_from(key.serialize_der()).expect("test key der");
+        (vec![cert.der().clone()], key_der, key_pem)
+    }
+
+    fn test_tls_server_config(alpn: &[&str]) -> (Arc<tokio_rustls::rustls::ServerConfig>, String) {
+        ensure_crypto_provider();
+        let (chain, key, key_pem) = test_cert();
+        let mut config = tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .expect("test server config");
+        config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
+        (Arc::new(config), key_pem)
+    }
+
+    fn dns_answer_for_test(query: &[u8]) -> Vec<u8> {
+        let mut end = 12;
+        let mut name = String::new();
+        while let Some(&len) = query.get(end) {
+            end += 1;
+            if len == 0 {
+                break;
+            }
+            let label = query.get(end..end + len as usize).unwrap_or_default();
+            name.push_str(&String::from_utf8_lossy(label).to_ascii_lowercase());
+            name.push('.');
+            end += len as usize;
+        }
+        let qtype = u16::from_be_bytes([
+            query.get(end).copied().unwrap_or_default(),
+            query.get(end + 1).copied().unwrap_or_default(),
+        ]);
+        end += 4;
+        let known = name.ends_with("origin.test.");
+        let answers = u16::from(known && qtype == 1);
+        let flags: u16 = if known { 0x8180 } else { 0x8183 };
+        let mut message = query.get(..2).unwrap_or(&[0, 0]).to_vec();
+        message.extend_from_slice(&flags.to_be_bytes());
+        message.extend_from_slice(&1u16.to_be_bytes());
+        message.extend_from_slice(&answers.to_be_bytes());
+        message.extend_from_slice(&[0, 0, 0, 0]);
+        message.extend_from_slice(query.get(12..end).unwrap_or_default());
+        if answers == 1 {
+            message.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+        }
+        message
+    }
+
+    #[tokio::test]
+    async fn resolve_with_tokio_records_lookup_and_preserves_dns_exit_code() {
+        use hickory_resolver::config::ConnectionConfig;
+
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind udp dns");
+        let udp_addr = socket.local_addr().expect("udp dns addr");
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+                let answer = dns_answer_for_test(&buf[..len]);
+                let _ = socket.send_to(&answer, peer).await;
+            }
+        });
+
+        let mut conn = ConnectionConfig::udp();
+        conn.port = udp_addr.port();
+        let ns = NameServerConfig::new(udp_addr.ip(), true, vec![conn]);
+        let config = ResolverConfig::from_parts(None, vec![], vec![ns]);
+        let mut builder =
+            TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
+        builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4Only;
+        let resolver = builder.build().expect("build test resolver");
+
+        let mut stat = HttpStat {
+            dns_attempted: true,
+            ..Default::default()
+        };
+        let (ips, until) = resolve_with_tokio(
+            &resolver,
+            "www.origin.test",
+            Duration::from_secs(2),
+            &mut stat,
+        )
+        .await
+        .expect("udp lookup");
+        assert_eq!(ips, vec![IpAddr::from([127, 0, 0, 1])]);
+        assert!(stat.dns_lookup.is_some());
+        let resolved = finish_lookup(
+            &req("http://www.origin.test/"),
+            &mut stat,
+            "www.origin.test".to_string(),
+            "www.origin.test".to_string(),
+            80,
+            ips,
+            until,
+        )
+        .expect("finish lookup");
+        assert_eq!(
+            resolved.addrs,
+            vec![SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 80)]
+        );
+
+        let mut fail_stat = HttpStat {
+            dns_attempted: true,
+            ..Default::default()
+        };
+        let err = resolve_with_tokio(
+            &resolver,
+            "missing.invalid",
+            Duration::from_secs(2),
+            &mut fail_stat,
+        )
+        .await
+        .unwrap_err();
+        assert!(fail_stat.dns_lookup.is_none());
+        fail_stat.error = Some(err.to_string());
+        assert_eq!(fail_stat.exit_code(), 2);
+
+        server.abort();
+    }
+
+    #[cfg(feature = "doh")]
+    #[tokio::test]
+    async fn resolve_secure_records_timing_and_preserves_dns_exit_code() {
+        let (server_cfg, _) = test_tls_server_config(&["dot"]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind dot listener");
+        let dot_addr = listener.local_addr().expect("dot addr");
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    loop {
+                        let mut len_buf = [0u8; 2];
+                        if tls.read_exact(&mut len_buf).await.is_err() {
+                            break;
+                        }
+                        let mut query = vec![0u8; u16::from_be_bytes(len_buf) as usize];
+                        if tls.read_exact(&mut query).await.is_err() {
+                            break;
+                        }
+                        let answer = dns_answer_for_test(&query);
+                        if tls
+                            .write_all(&(answer.len() as u16).to_be_bytes())
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if tls.write_all(&answer).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut ok_req = req("http://www.origin.test/");
+        ok_req.dns_servers = Some(vec!["tls://localhost:1".to_string()]);
+        ok_req.connect_to = vec![format!("localhost:1:127.0.0.1:{}", dot_addr.port())];
+        ok_req.skip_verify = true;
+        let mut ok_stat = HttpStat::default();
+        let resolved = dns_resolve(&ok_req, &mut ok_stat)
+            .await
+            .expect("dot resolve");
+        assert_eq!(
+            resolved.addrs,
+            vec![SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 80)]
+        );
+        assert!(ok_stat.dns_connect.is_some());
+        assert!(ok_stat.dns_lookup.is_some());
+        assert!(ok_stat.dns_lookup >= ok_stat.dns_connect);
+        assert!(ok_stat.dns_query().is_some());
+
+        let mut nx_req = req("http://missing.invalid/");
+        nx_req.dns_servers = ok_req.dns_servers.clone();
+        nx_req.connect_to = ok_req.connect_to.clone();
+        nx_req.skip_verify = true;
+        let mut nx_stat = HttpStat::default();
+        let err = dns_resolve(&nx_req, &mut nx_stat).await.err().unwrap();
+        assert!(nx_stat.dns_attempted);
+        assert!(nx_stat.dns_lookup.is_none());
+        nx_stat.error = Some(err.to_string());
+        assert_eq!(nx_stat.exit_code(), 2);
+
+        let mut bad_name_req = req("http://www.origin.test/");
+        bad_name_req.dns_servers = Some(vec!["tls://a..b:1".to_string()]);
+        let mut bad_name_stat = HttpStat::default();
+        let err = dns_resolve(&bad_name_req, &mut bad_name_stat)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::InvalidDnsName { .. }));
+        assert!(bad_name_stat.dns_attempted);
+        assert!(bad_name_stat.dns_lookup.is_none());
+        bad_name_stat.error = Some(err.to_string());
+        assert_eq!(bad_name_stat.exit_code(), 2);
+
+        let mut refused_req = req("http://www.origin.test/");
+        refused_req.dns_servers = Some(vec!["tls://127.0.0.1:1".to_string()]);
+        let mut refused_stat = HttpStat::default();
+        let err = dns_resolve(&refused_req, &mut refused_stat)
+            .await
+            .err()
+            .unwrap();
+        assert!(refused_stat.dns_attempted);
+        assert!(refused_stat.dns_lookup.is_none());
+        refused_stat.error = Some(err.to_string());
+        assert_eq!(refused_stat.exit_code(), 2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn tls_handshake_records_timing_and_preserves_exit_code_4() {
+        let (server_cfg, key_pem) = test_tls_server_config(&["h2", "http/1.1"]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind tls listener");
+        let addr = listener.local_addr().expect("tls listener addr");
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(stream).await;
+                });
+            }
+        });
+
+        let mut ok_req = req(&format!("https://localhost:{}/", addr.port()));
+        ok_req.skip_verify = true;
+        let stream = TcpStream::connect(addr).await.expect("tcp connect");
+        let mut ok_stat = HttpStat {
+            tcp_connect: Some(Duration::from_millis(1)),
+            ..Default::default()
+        };
+        let (_, is_h2) = tls_handshake("localhost".to_string(), stream, &ok_req, &mut ok_stat)
+            .await
+            .expect("tls handshake");
+        assert!(is_h2);
+        assert!(ok_stat.tls_handshake.is_some());
+        assert_eq!(ok_stat.tls.as_deref(), Some("tls v1.3"));
+        assert_eq!(ok_stat.alpn.as_deref(), Some("h2"));
+
+        let untrusted_req = req(&format!("https://localhost:{}/", addr.port()));
+        let stream = TcpStream::connect(addr).await.expect("tcp connect");
+        let mut untrusted_stat = HttpStat {
+            tcp_connect: Some(Duration::from_millis(1)),
+            ..Default::default()
+        };
+        let err = tls_handshake(
+            "localhost".to_string(),
+            stream,
+            &untrusted_req,
+            &mut untrusted_stat,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(untrusted_stat.tls_handshake.is_none());
+        untrusted_stat.error = Some(err.to_string());
+        assert_eq!(untrusted_stat.exit_code(), 4);
+
+        let stream = TcpStream::connect(addr).await.expect("tcp connect");
+        let mut bad_name_stat = HttpStat {
+            tcp_connect: Some(Duration::from_millis(1)),
+            ..Default::default()
+        };
+        let err = tls_handshake("a..b".to_string(), stream, &ok_req, &mut bad_name_stat)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::InvalidDnsName { .. }));
+        assert!(bad_name_stat.tls_handshake.is_none());
+        bad_name_stat.error = Some(err.to_string());
+        assert_eq!(bad_name_stat.exit_code(), 4);
+
+        let mut bad_cert_req = ok_req.clone();
+        bad_cert_req.client_cert = Some(Vec::new());
+        bad_cert_req.client_key = Some(key_pem.into_bytes());
+        let stream = TcpStream::connect(addr).await.expect("tcp connect");
+        let mut bad_cert_stat = HttpStat {
+            tcp_connect: Some(Duration::from_millis(1)),
+            ..Default::default()
+        };
+        let err = tls_handshake(
+            "localhost".to_string(),
+            stream,
+            &bad_cert_req,
+            &mut bad_cert_stat,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(err, Error::Rustls { .. }));
+        assert!(bad_cert_stat.tls_handshake.is_none());
+        bad_cert_stat.error = Some(err.to_string());
+        assert_eq!(bad_cert_stat.exit_code(), 4);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn quic_connect_single_and_race_record_timing() {
+        let (server_cfg, key_pem) = test_tls_server_config(&[ALPN_HTTP3]);
+        let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from((*server_cfg).clone())
+            .expect("quic server crypto");
+        let endpoint = quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(quic_crypto)),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .expect("quic server endpoint");
+        let quic_addr = endpoint.local_addr().expect("quic server addr");
+        let server_ep = endpoint.clone();
+        let server = tokio::spawn(async move {
+            while let Some(incoming) = server_ep.accept().await {
+                tokio::spawn(async move {
+                    let _ = incoming.await;
+                });
+            }
+        });
+
+        let mut ok_req = req(&format!("https://localhost:{}/", quic_addr.port()));
+        ok_req.skip_verify = true;
+        ok_req.alpn_protocols = vec![ALPN_HTTP3.to_string()];
+
+        let mut single_stat = HttpStat::default();
+        let qc = quic_connect(
+            "localhost".to_string(),
+            vec![quic_addr],
+            &ok_req,
+            &mut single_stat,
+        )
+        .await
+        .expect("single quic connect");
+        assert!(single_stat.quic_connect.is_some());
+        assert_eq!(single_stat.tls.as_deref(), Some("tls v1.3"));
+        assert_eq!(single_stat.alpn.as_deref(), Some(ALPN_HTTP3));
+        assert_eq!(
+            single_stat.addr.as_deref(),
+            Some(quic_addr.to_string().as_str())
+        );
+        qc.conn.close(0u32.into(), b"done");
+        qc.endpoint.close(0u32.into(), b"done");
+
+        let mut race_stat = HttpStat::default();
+        let dead_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let qc = quic_connect(
+            "localhost".to_string(),
+            vec![dead_addr, quic_addr],
+            &ok_req,
+            &mut race_stat,
+        )
+        .await
+        .expect("raced quic connect");
+        assert!(race_stat.quic_connect.is_some());
+        assert_eq!(qc.conn.remote_address(), quic_addr);
+        qc.conn.close(0u32.into(), b"done");
+        qc.endpoint.close(0u32.into(), b"done");
+
+        let mut bind_req = ok_req.clone();
+        bind_req.bind_addr = Some("::1".parse().unwrap());
+        let mut bind_stat = HttpStat::default();
+        assert!(quic_connect(
+            "localhost".to_string(),
+            vec![quic_addr],
+            &bind_req,
+            &mut bind_stat,
+        )
+        .await
+        .is_err());
+        assert!(bind_stat.quic_connect.is_none());
+
+        let mut bad_cert_req = ok_req.clone();
+        bad_cert_req.client_cert = Some(Vec::new());
+        bad_cert_req.client_key = Some(key_pem.into_bytes());
+        let mut bad_cert_stat = HttpStat::default();
+        let err = quic_connect(
+            "localhost".to_string(),
+            vec![quic_addr],
+            &bad_cert_req,
+            &mut bad_cert_stat,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(err, Error::Rustls { .. }));
+        assert!(bad_cert_stat.quic_connect.is_none());
+
+        server.abort();
+        endpoint.close(0u32.into(), b"done");
     }
 }

@@ -126,6 +126,50 @@ fn untrusted_certificate_is_a_tls_failure_unless_skipped() {
 }
 
 #[test]
+fn invalid_dns_name_and_bad_client_cert_are_tls_failures() {
+    let origin = http_server(Some(H2_AND_H1));
+
+    let run = httpstat(&[
+        "--json",
+        "--resolve",
+        "127.0.0.1",
+        &format!("https://a..b:{}/", origin.port()),
+    ]);
+    let stat = single(run.json());
+    assert_eq!(run.code, 4, "{}", run.stdout);
+    assert!(
+        error_of(&stat).contains("invalid dns name"),
+        "{}",
+        run.stdout
+    );
+    assert!(is_duration(&stat["timing"]["tcp_connect_us"]));
+    assert!(stat["timing"]["tls_handshake_us"].is_null());
+
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let bad_cert = dir.join(format!("bad-cert-{}.pem", std::process::id()));
+    let key_file = dir.join(format!("client-key-{}.pem", std::process::id()));
+    std::fs::write(&bad_cert, "").expect("write bad cert");
+    std::fs::write(&key_file, &ca().key_pem).expect("write key");
+    let run = httpstat(&[
+        "--json",
+        "--resolve",
+        "127.0.0.1",
+        "--cert",
+        &bad_cert.display().to_string(),
+        "--key",
+        &key_file.display().to_string(),
+        &format!("https://localhost:{}/", origin.port()),
+    ]);
+    let _ = std::fs::remove_file(&bad_cert);
+    let _ = std::fs::remove_file(&key_file);
+    let stat = single(run.json());
+    assert_eq!(run.code, 4, "{}", run.stdout);
+    assert!(error_of(&stat).contains("rustls"), "{}", run.stdout);
+    assert!(is_duration(&stat["timing"]["tcp_connect_us"]));
+    assert!(stat["timing"]["tls_handshake_us"].is_null());
+}
+
+#[test]
 fn failures_map_to_their_exit_codes() {
     let origin = http_server(None);
     let exit_code = |args: &[&str]| httpstat(args).code;
@@ -593,6 +637,11 @@ fn secure_dns_failures_are_dns_failures() {
     let run = fetch_via("https://", origin);
     assert_eq!(run.code, 2, "{}", run.stdout);
     assert!(error_of(&run.json()).contains("invalid dns server"));
+
+    // Invalid DNS name on the resolver URL is still a DNS failure.
+    let run = fetch_via("https://a..b:1/dns-query", origin);
+    assert_eq!(run.code, 2, "{}", run.stdout);
+    assert!(error_of(&run.json()).contains("invalid dns name"));
 
     // The resolver's certificate is verified...
     let url = format!("http://www.{RESOLVABLE}:{}/", origin.port());
