@@ -345,6 +345,20 @@ async fn handle(request: Request<Incoming>) -> Result<Response<Body>, Infallible
             "application/dns-message",
             full(dns_answer(&body)),
         ),
+        ("POST", "/chunked-dns") if is_dns_message => {
+            let answer = dns_answer(&body);
+            let mid = answer.len() / 2;
+            let chunks = vec![
+                Ok::<_, Infallible>(hyper::body::Frame::data(Bytes::copy_from_slice(
+                    &answer[..mid],
+                ))),
+                Ok(hyper::body::Frame::data(Bytes::copy_from_slice(
+                    &answer[mid..],
+                ))),
+            ];
+            let streamed = http_body_util::StreamBody::new(futures::stream::iter(chunks)).boxed();
+            respond(StatusCode::OK, "application/dns-message", streamed)
+        }
         (_, other) => match other
             .strip_prefix("/status/")
             .and_then(|c| c.parse::<u16>().ok())

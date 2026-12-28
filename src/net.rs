@@ -623,7 +623,7 @@ async fn resolve_secure(
         let tls = tls_connect_with(connector, server_name, tcp, None).await?;
         let connect_at = dns_start.elapsed();
         let mut transport = if dns.dot {
-            SecureTransport::Dot(tls)
+            SecureTransport::Dot(Box::new(tls))
         } else if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
             let io: OriginIo = Box::new(tls);
             let (sender, conn) =
@@ -635,7 +635,14 @@ async fn resolve_secure(
             });
             SecureTransport::Doh2(sender)
         } else {
-            SecureTransport::Doh1(tls)
+            let io: OriginIo = Box::new(tls);
+            let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+                .await
+                .map_err(|e| Error::Hyper { source: e })?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            SecureTransport::Doh1(sender)
         };
         let mut answers = Vec::with_capacity(queries.len());
         match &mut transport {
@@ -649,14 +656,14 @@ async fn resolve_secure(
                 });
                 answers = futures::future::join_all(exchanges).await;
             }
-            SecureTransport::Doh1(tls) => {
+            SecureTransport::Doh1(sender) => {
                 for query in &queries {
-                    answers.push(doh_exchange(tls, &authority, &dns.path, query).await);
+                    answers.push(doh1_exchange(sender, &authority, &dns.path, query).await);
                 }
             }
             SecureTransport::Dot(tls) => {
                 for query in &queries {
-                    answers.push(dot_exchange(tls, query).await);
+                    answers.push(dot_exchange(&mut **tls, query).await);
                 }
             }
         }
@@ -703,34 +710,30 @@ async fn resolve_secure(
 /// The connection to a DoH/DoT resolver once TLS is up.
 #[cfg(feature = "doh")]
 enum SecureTransport {
-    Dot(TlsStream<TcpStream>),
+    Dot(Box<TlsStream<TcpStream>>),
     /// DoH over HTTP/1.1, for a resolver that does not negotiate `h2`.
-    Doh1(TlsStream<TcpStream>),
+    Doh1(hyper::client::conn::http1::SendRequest<TrackedBody>),
     Doh2(hyper::client::conn::http2::SendRequest<TrackedBody>),
 }
 
-/// One DoH query over HTTP/2.
 #[cfg(feature = "doh")]
-async fn doh2_exchange(
-    sender: &mut hyper::client::conn::http2::SendRequest<TrackedBody>,
-    authority: &str,
-    path: &str,
+fn build_doh_request(
+    uri: String,
+    host_header: Option<&str>,
     query: &[u8],
-) -> Result<Vec<u8>> {
+) -> Result<http::Request<TrackedBody>> {
     let (body, _) = TrackedBody::new(bytes::Bytes::copy_from_slice(query));
-    let request = http::Request::post(format!("https://{authority}{path}"))
+    let mut builder = http::Request::post(uri)
         .header(http::header::CONTENT_TYPE, "application/dns-message")
-        .header(http::header::ACCEPT, "application/dns-message")
-        .body(body)
-        .map_err(|e| Error::Http { source: e })?;
-    sender
-        .ready()
-        .await
-        .map_err(|e| Error::Hyper { source: e })?;
-    let response = sender
-        .send_request(request)
-        .await
-        .map_err(|e| Error::Hyper { source: e })?;
+        .header(http::header::ACCEPT, "application/dns-message");
+    if let Some(host) = host_header {
+        builder = builder.header(http::header::HOST, host);
+    }
+    builder.body(body).map_err(|e| Error::Http { source: e })
+}
+
+#[cfg(feature = "doh")]
+async fn read_doh_response(response: http::Response<hyper::body::Incoming>) -> Result<Vec<u8>> {
     if response.status() != http::StatusCode::OK {
         return Err(Error::Common {
             category: "dns".to_string(),
@@ -755,87 +758,44 @@ async fn doh2_exchange(
     Ok(message)
 }
 
+/// One DoH query over HTTP/1.1.
 #[cfg(feature = "doh")]
-async fn doh_exchange<S>(stream: &mut S, host: &str, path: &str, query: &[u8]) -> Result<Vec<u8>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
-        query.len()
-    );
-    stream
-        .write_all(req.as_bytes())
+async fn doh1_exchange(
+    sender: &mut hyper::client::conn::http1::SendRequest<TrackedBody>,
+    authority: &str,
+    path: &str,
+    query: &[u8],
+) -> Result<Vec<u8>> {
+    let request = build_doh_request(path.to_string(), Some(authority), query)?;
+    sender
+        .ready()
         .await
-        .map_err(|e| Error::Io { source: e })?;
-    stream
-        .write_all(query)
+        .map_err(|e| Error::Hyper { source: e })?;
+    let response = sender
+        .send_request(request)
         .await
-        .map_err(|e| Error::Io { source: e })?;
+        .map_err(|e| Error::Hyper { source: e })?;
+    read_doh_response(response).await
+}
 
-    let mut header = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
-    loop {
-        stream
-            .read_exact(&mut byte)
-            .await
-            .map_err(|e| Error::Io { source: e })?;
-        header.push(byte[0]);
-        if header.ends_with(b"\r\n\r\n") {
-            break;
-        }
-        if header.len() > 8192 {
-            return Err(Error::Common {
-                category: "dns".to_string(),
-                message: "doh response header too large".to_string(),
-            });
-        }
-    }
-    let text = String::from_utf8_lossy(&header);
-    let status = text
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    if status != 200 {
-        return Err(Error::Common {
-            category: "dns".to_string(),
-            message: format!("doh status {status}"),
-        });
-    }
-    let mut length: Option<usize> = None;
-    let mut chunked = false;
-    for line in text.lines().skip(1) {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        if name.eq_ignore_ascii_case("content-length") {
-            length = value.trim().parse().ok();
-        } else if name.eq_ignore_ascii_case("transfer-encoding")
-            && value.to_ascii_lowercase().contains("chunked")
-        {
-            chunked = true;
-        }
-    }
-    if chunked {
-        return Err(Error::Common {
-            category: "dns".to_string(),
-            message: "doh response used chunked encoding".to_string(),
-        });
-    }
-    let Some(length) = length else {
-        return Err(Error::Common {
-            category: "dns".to_string(),
-            message: "doh response missing content-length".to_string(),
-        });
-    };
-    let mut body = vec![0u8; length];
-    stream
-        .read_exact(&mut body)
+/// One DoH query over HTTP/2.
+#[cfg(feature = "doh")]
+async fn doh2_exchange(
+    sender: &mut hyper::client::conn::http2::SendRequest<TrackedBody>,
+    authority: &str,
+    path: &str,
+    query: &[u8],
+) -> Result<Vec<u8>> {
+    let request = build_doh_request(format!("https://{authority}{path}"), None, query)?;
+    sender
+        .ready()
         .await
-        .map_err(|e| Error::Io { source: e })?;
-    Ok(body)
+        .map_err(|e| Error::Hyper { source: e })?;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|e| Error::Hyper { source: e })?;
+    read_doh_response(response).await
 }
 
 #[cfg(feature = "doh")]
@@ -2132,5 +2092,60 @@ mod tests {
             5,
             "unexpected err: {timeout_err}"
         );
+    }
+
+    #[cfg(feature = "doh")]
+    #[tokio::test]
+    async fn doh1_exchange_handles_chunked_and_oversize_responses() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut req_buf = [0u8; 1024];
+            // Request 1: chunked 200 response across two chunks.
+            let _ = server.read(&mut req_buf).await.unwrap();
+            let answer = dns_answer_for_test(&encode_query(1, "www.origin.test", QTYPE_A));
+            let mid = answer.len() / 2;
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                mid
+            );
+            server.write_all(resp1.as_bytes()).await.unwrap();
+            server.write_all(&answer[..mid]).await.unwrap();
+            let resp1_tail = format!("\r\n{:x}\r\n", answer.len() - mid);
+            server.write_all(resp1_tail.as_bytes()).await.unwrap();
+            server.write_all(&answer[mid..]).await.unwrap();
+            server.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+
+            // Request 2 (keep-alive reuse): oversized response (> u16::MAX).
+            let _ = server.read(&mut req_buf).await.unwrap();
+            let oversize = usize::from(u16::MAX) + 1;
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {oversize}\r\n\r\n"
+            );
+            server.write_all(resp2.as_bytes()).await.unwrap();
+            let big = vec![0u8; oversize];
+            let _ = server.write_all(&big).await;
+        });
+
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client))
+            .await
+            .expect("doh1 handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let q1 = encode_query(1, "www.origin.test", QTYPE_A);
+        let msg = doh1_exchange(&mut sender, "dns.test", "/chunked-dns", &q1)
+            .await
+            .expect("chunked doh1 response");
+        let records = parse_records(&msg).expect("parse chunked dns answer");
+        assert_eq!(records[0].addr, IpAddr::from([127, 0, 0, 1]));
+
+        let q2 = encode_query(2, "www.origin.test", QTYPE_AAAA);
+        let err = doh1_exchange(&mut sender, "dns.test", "/chunked-dns", &q2)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("doh response too large"), "{err}");
+
+        server_task.abort();
     }
 }

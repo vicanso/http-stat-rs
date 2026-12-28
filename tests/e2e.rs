@@ -751,6 +751,16 @@ fn doh_resolver_over_http1() {
 
 #[cfg(feature = "doh")]
 #[test]
+fn doh_resolver_over_http1_supports_chunked_responses() {
+    let resolver = http_server(Some(&["http/1.1"]));
+    assert_resolved(&format!(
+        "https://127.0.0.1:{}/chunked-dns",
+        resolver.port()
+    ));
+}
+
+#[cfg(feature = "doh")]
+#[test]
 fn doh_resolver_on_a_custom_path() {
     let resolver = http_server(Some(H2_AND_H1));
     assert_resolved(&format!("https://127.0.0.1:{}/custom/dns", resolver.port()));
