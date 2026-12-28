@@ -173,6 +173,10 @@ pub struct HttpRequest {
     /// Stream the decoded body to this file. Set only when the caller does not
     /// need the bytes in memory (`--jq` / `--pretty` leave it empty).
     pub output_path: Option<PathBuf>,
+    /// When true, followed redirect hops (301/302/303/307/308 with a valid
+    /// `Location`) discard their body instead of creating/truncating
+    /// `output_path`.
+    pub skip_redirect_output: bool,
     /// The instant the whole request has to be done by (`--max-time`). No
     /// phase waits past it, so a request that runs out of time still
     /// reports the phases it finished.

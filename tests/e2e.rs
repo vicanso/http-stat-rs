@@ -309,6 +309,91 @@ fn redirects_are_followed_only_with_dash_l() {
 }
 
 #[test]
+fn follow_redirect_with_output_ignores_intermediate_redirect_bodies() {
+    let origin = http_server(None);
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+
+    let out_ok = dir.join(format!("redir-ok-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&out_ok);
+    let run = httpstat(&[
+        "-L",
+        "-o",
+        &out_ok.display().to_string(),
+        &format!("http://{origin}/redirect-with-body"),
+    ]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let saved = std::fs::read_to_string(&out_ok).expect("saved final target");
+    let _ = std::fs::remove_file(&out_ok);
+    assert_eq!(saved, HELLO);
+
+    let out_missing = dir.join(format!("redir-missing-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&out_missing);
+    let run = httpstat(&[
+        "-L",
+        "-o",
+        &out_missing.display().to_string(),
+        &format!("http://{origin}/redirect-refused"),
+    ]);
+    assert_eq!(run.code, 3, "{}", run.stdout);
+    assert!(
+        !out_missing.exists(),
+        "intermediate redirect created output file"
+    );
+
+    let out_existing = dir.join(format!("redir-existing-{}.txt", std::process::id()));
+    std::fs::write(&out_existing, "existing content").expect("seed existing file");
+    let run = httpstat(&[
+        "-L",
+        "-o",
+        &out_existing.display().to_string(),
+        &format!("http://{origin}/redirect-refused"),
+    ]);
+    let content = std::fs::read_to_string(&out_existing).expect("read existing file");
+    let _ = std::fs::remove_file(&out_existing);
+    assert_eq!(run.code, 3, "{}", run.stdout);
+    assert_eq!(content, "existing content");
+
+    // When --max-redirs stops on hop 1 (`followed == max_redirs`), that terminal
+    // hop still writes its body instead of discarding it.
+    let out_capped = dir.join(format!("redir-capped-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&out_capped);
+    let run = httpstat(&[
+        "-L",
+        "--max-redirs",
+        "1",
+        "-o",
+        &out_capped.display().to_string(),
+        &format!("http://{origin}/redirect-chain"),
+    ]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let capped = std::fs::read_to_string(&out_capped).expect("saved capped redirect");
+    let _ = std::fs::remove_file(&out_capped);
+    assert_eq!(capped, "intermediate redirect body\n");
+}
+
+#[test]
+fn silent_mode_succeeds_for_http_and_grpc_health() {
+    let origin = http_server(None);
+    let run = httpstat(&["-s", &format!("http://{origin}/")]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let text = strip_ansi(&run.stdout);
+    assert!(text.contains("200"), "{text}");
+    assert!(!text.contains(HELLO), "{text}");
+
+    let up = Grpc::default().start();
+    let run = httpstat(&["-s", &format!("grpc://{up}")]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+
+    let down = Grpc {
+        serving: false,
+        ..Default::default()
+    }
+    .start();
+    let run = httpstat(&["-s", &format!("grpc://{down}")]);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+}
+
+#[test]
 fn http1_upload_time_is_reported_as_request_send() {
     let origin = http_server(None);
 

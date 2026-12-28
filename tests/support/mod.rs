@@ -291,6 +291,41 @@ async fn handle(request: Request<Incoming>) -> Result<Response<Body>, Infallible
                 .insert(http::header::LOCATION, HeaderValue::from_static("/"));
             response
         }
+        (_, "/redirect-with-body") => {
+            let mut response = respond(
+                StatusCode::FOUND,
+                "text/plain",
+                full("intermediate redirect body\n"),
+            );
+            response
+                .headers_mut()
+                .insert(http::header::LOCATION, HeaderValue::from_static("/"));
+            response
+        }
+        (_, "/redirect-chain") => {
+            let mut response = respond(
+                StatusCode::FOUND,
+                "text/plain",
+                full("first hop redirect body\n"),
+            );
+            response.headers_mut().insert(
+                http::header::LOCATION,
+                HeaderValue::from_static("/redirect-with-body"),
+            );
+            response
+        }
+        (_, "/redirect-refused") => {
+            let mut response = respond(
+                StatusCode::FOUND,
+                "text/plain",
+                full("intermediate redirect body\n"),
+            );
+            response.headers_mut().insert(
+                http::header::LOCATION,
+                HeaderValue::from_static("http://127.0.0.1:1/"),
+            );
+            response
+        }
         (_, "/binary") => respond(StatusCode::OK, "application/octet-stream", full(BINARY)),
         (_, "/empty") => respond(StatusCode::OK, "application/octet-stream", full("")),
         (_, "/redirect-unicode") => {

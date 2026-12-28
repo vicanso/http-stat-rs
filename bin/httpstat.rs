@@ -675,6 +675,7 @@ async fn do_request(
     let mut seen = std::collections::HashSet::new();
     seen.insert(method_uri_key(&req));
     with_jar(jar, |j| apply_jar(&mut req, j));
+    req.skip_redirect_output = follow_redirect && max_redirs > 0;
     let mut stat = request(req.clone()).await;
     with_jar(jar, |j| store_response_cookies(j, &req.uri, &stat));
 
@@ -739,9 +740,10 @@ async fn do_request(
 
             hops.push(redirect_hop(&hop_url, &stat));
             with_jar(jar, |j| apply_jar(&mut req, j));
+            followed += 1;
+            req.skip_redirect_output = followed < max_redirs;
             stat = request(req.clone()).await;
             with_jar(jar, |j| store_response_cookies(j, &req.uri, &stat));
-            followed += 1;
         }
     }
     if !hops.is_empty() {
@@ -1974,6 +1976,9 @@ async fn main() {
     }
     if output.is_some() && args.jq.is_none() && !args.pretty && count == 1 && concurrency == 1 {
         req.output_path = output.as_ref().map(PathBuf::from);
+    }
+    if args.silent && !args.json && output.is_none() {
+        req.discard_body = true;
     }
     let alt_cache = if args.alt_svc {
         Some(Arc::new(Mutex::new(AltSvcCache::load())))

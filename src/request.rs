@@ -339,7 +339,21 @@ fn content_encoding(headers: &http::HeaderMap) -> String {
         .to_string()
 }
 
-fn pump_for(req: &HttpRequest, headers: &http::HeaderMap) -> std::result::Result<BodyPump, String> {
+fn pump_for(
+    req: &HttpRequest,
+    status: http::StatusCode,
+    headers: &http::HeaderMap,
+) -> std::result::Result<BodyPump, String> {
+    let is_followed_redirect = req.skip_redirect_output
+        && matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+        && headers
+            .get(http::header::LOCATION)
+            .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+            .map(str::trim)
+            .is_some_and(|loc| !loc.is_empty() && !loc.starts_with('#'));
+    if is_followed_redirect {
+        return BodyPump::new(req.max_body_size, None, true, "");
+    }
     // Decode inside the pump only for the streaming `-o` path. Memory and
     // discard keep the wire bytes; in-memory decode is timed after `total`.
     let encoding = if req.output_path.is_some() {
@@ -571,7 +585,7 @@ async fn h3_exchange(
     capture_server_timing(stat, resp.headers());
     capture_protocol_advertisements(stat, resp.headers());
 
-    let pump = pump_for(http_req, resp.headers())?;
+    let pump = pump_for(http_req, resp.status(), resp.headers())?;
     let ct = Instant::now();
     let mut pump = pump;
     loop {
@@ -724,7 +738,7 @@ async fn consume_response(
     stat.version = Some(format!("{:?}", resp.version()));
     capture_server_timing(&mut stat, resp.headers());
     capture_protocol_advertisements(&mut stat, resp.headers());
-    let pump = match pump_for(http_req, resp.headers()) {
+    let pump = match pump_for(http_req, resp.status(), resp.headers()) {
         Ok(p) => p,
         Err(e) => return finish_with_error(stat, e, start),
     };
@@ -1465,5 +1479,34 @@ mod tests {
         assert!(clock.last().is_none());
 
         reader.abort();
+    }
+
+    #[test]
+    fn pump_for_skips_output_on_followed_redirects() {
+        let dir = std::env::temp_dir();
+        let out = dir.join(format!("httpstat-pump-skip-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+
+        let mut req = HttpRequest::try_from("http://example.com/").unwrap();
+        req.output_path = Some(out.clone());
+        req.skip_redirect_output = true;
+
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::LOCATION, "/next".parse().unwrap());
+        let mut pump = pump_for(&req, http::StatusCode::FOUND, &headers).unwrap();
+        pump.push(b"redirect body", Instant::now()).unwrap();
+        let drained = pump.finish().unwrap();
+        assert!(drained.bytes.is_none());
+        assert!(drained.saved_to.is_none());
+        assert!(!out.exists());
+
+        // Fragment-only Location does not follow, so output_path is still written.
+        headers.insert(http::header::LOCATION, "#section".parse().unwrap());
+        let mut pump = pump_for(&req, http::StatusCode::FOUND, &headers).unwrap();
+        pump.push(b"keep me", Instant::now()).unwrap();
+        let drained = pump.finish().unwrap();
+        assert!(drained.saved_to.is_some());
+        assert_eq!(std::fs::read(&out).unwrap(), b"keep me");
+        let _ = std::fs::remove_file(&out);
     }
 }

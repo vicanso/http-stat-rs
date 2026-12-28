@@ -252,6 +252,10 @@ pub struct HttpStat {
     pub trailers: Option<HeaderMap<HeaderValue>>,
     /// Path written by the streaming `-o` sink.
     pub output_saved: Option<String>,
+    /// Cached temp file path from `Display` saving a non-text/large body so
+    /// repeated `Display` calls do not create duplicate `/tmp` files.
+    #[doc(hidden)]
+    pub saved_temp_path: std::sync::Arc<std::sync::OnceLock<String>>,
     pub addr: Option<String>,
     pub grpc_status: Option<String>,
     pub status: Option<StatusCode>,
@@ -2049,13 +2053,24 @@ impl fmt::Display for HttpStat {
             } else {
                 // A body that is not UTF-8 is saved as it was received.
                 let saved: &[u8] = if is_utf8 { body.as_bytes() } else { raw };
-                let mut save_tips = "".to_string();
-                if let Ok(mut file) = NamedTempFile::new() {
-                    if let Ok(()) = file.write_all(saved) {
-                        save_tips = format!("{}: {}", s.saved_to, file.path().display());
-                        let _ = file.keep();
+                let save_tips = if let Some(path) = self.saved_temp_path.get() {
+                    format!("{}: {path}", s.saved_to)
+                } else if let Ok(mut file) = NamedTempFile::new() {
+                    if file.write_all(saved).is_ok() {
+                        if let Ok((_, kept)) = file.keep() {
+                            let path = self
+                                .saved_temp_path
+                                .get_or_init(|| kept.display().to_string());
+                            format!("{}: {path}", s.saved_to)
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
                     }
-                }
+                } else {
+                    String::new()
+                };
                 let text = format!(
                     "{} {}",
                     s.body_discarded,
@@ -2877,5 +2892,29 @@ mod tests {
             ..Default::default()
         };
         assert!(no_body.to_json().get("throughput").is_none());
+    }
+
+    #[test]
+    fn display_saves_binary_body_idempotently() {
+        let stat = HttpStat {
+            status: Some(StatusCode::OK),
+            body: Some(Bytes::from_static(&[0xff, 0xfe, 0x00, 0x01])),
+            body_size: Some(4),
+            ..Default::default()
+        };
+        let first = stat.to_string();
+        let path = stat
+            .saved_temp_path
+            .get()
+            .expect("temp path recorded")
+            .clone();
+        assert!(first.contains(&format!("saved to: {path}")), "{first}");
+        assert_eq!(std::fs::read(&path).unwrap(), &[0xff, 0xfe, 0x00, 0x01]);
+
+        let second = stat.to_string();
+        assert_eq!(second, first);
+        assert_eq!(stat.saved_temp_path.get(), Some(&path));
+
+        let _ = std::fs::remove_file(&path);
     }
 }
