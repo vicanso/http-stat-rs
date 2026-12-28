@@ -20,8 +20,8 @@ use super::error::{Error, Result};
 use super::finish_with_error;
 use super::grpc::{self, grpc_request};
 use super::net::{
-    capture_quic_certs, dns_resolve, preload_roots, quic_connect, tcp_connect, tls_connect_stream,
-    tls_handshake, QuicConnect,
+    capture_quic_certs, dns_resolve, preload_roots, quic_connect, resolve_proxy, tcp_connect,
+    tls_connect_stream, tls_handshake, QuicConnect,
 };
 use super::proxy::{basic_auth_header, http_connect, socks5_connect, ProxyConfig, ProxyKind};
 use super::quic_info::QuicInfo;
@@ -585,19 +585,18 @@ async fn tcp_via_proxy(http_req: &HttpRequest, stat: &mut HttpStat) -> Result<Tc
     let target_port = http_req.get_port();
 
     if let Some(proxy) = http_req.proxy.as_deref().and_then(ProxyConfig::parse) {
-        let proxy_addr = format!("{}:{}", proxy.host, proxy.port);
+        let proxy_addrs = resolve_proxy(http_req, &proxy.host, proxy.port).await?;
         let tcp_start = Instant::now();
-        let proxy_stream = timeout(
+        let (winner, proxy_stream) = timeout(
             http_req.tcp_limit(),
-            tokio::net::TcpStream::connect(&proxy_addr),
+            crate::happy::race_tcp_inner(proxy_addrs, http_req.bind_addr),
         )
         .await
         .map_err(|e| Error::Timeout { source: e })?
         .map_err(|e| Error::Io { source: e })?;
         stat.proxy_connect = Some(tcp_start.elapsed());
-        if let Ok(peer) = proxy_stream.peer_addr() {
-            stat.addr = Some(peer.to_string());
-        }
+        http_req.note_dns_winner(&proxy.host, proxy.port, winner);
+        stat.addr = Some(winner.to_string());
         let (baseline, probe) = crate::tcp_info::TcpInfoProbe::capture(&proxy_stream);
         stat.tcp_info_post_connect = baseline;
 
@@ -625,7 +624,12 @@ async fn tcp_via_proxy(http_req: &HttpRequest, stat: &mut HttpStat) -> Result<Tc
                 Some(http_req.tls_limit()),
             )
             .await?;
-            let tunneled = http_connect(tls, &target_host, target_port, auth.as_deref()).await?;
+            let tunneled = timeout(
+                http_req.tcp_limit(),
+                http_connect(tls, &target_host, target_port, auth.as_deref()),
+            )
+            .await
+            .map_err(|e| Error::Timeout { source: e })??;
             stat.proxy_handshake = Some(handshake_start.elapsed());
             BoxedIo::ProxyTls(Box::new(tunneled))
         } else if is_http_forward {
@@ -633,15 +637,22 @@ async fn tcp_via_proxy(http_req: &HttpRequest, stat: &mut HttpStat) -> Result<Tc
         } else {
             match proxy.kind {
                 ProxyKind::Socks5 => {
-                    let tunneled =
-                        socks5_connect(proxy_stream, &target_host, target_port, user, pass).await?;
+                    let tunneled = timeout(
+                        http_req.tcp_limit(),
+                        socks5_connect(proxy_stream, &target_host, target_port, user, pass),
+                    )
+                    .await
+                    .map_err(|e| Error::Timeout { source: e })??;
                     stat.proxy_handshake = Some(handshake_start.elapsed());
                     BoxedIo::Plain(tunneled)
                 }
                 ProxyKind::Http => {
-                    let tunneled =
-                        http_connect(proxy_stream, &target_host, target_port, auth.as_deref())
-                            .await?;
+                    let tunneled = timeout(
+                        http_req.tcp_limit(),
+                        http_connect(proxy_stream, &target_host, target_port, auth.as_deref()),
+                    )
+                    .await
+                    .map_err(|e| Error::Timeout { source: e })??;
                     stat.proxy_handshake = Some(handshake_start.elapsed());
                     BoxedIo::Plain(tunneled)
                 }

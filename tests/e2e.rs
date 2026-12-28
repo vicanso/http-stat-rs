@@ -533,6 +533,83 @@ fn unreachable_proxy_is_a_connection_failure() {
     assert_eq!(run.code, 3, "{}", run.stdout);
 }
 
+#[test]
+fn hung_proxy_times_out_under_connect_timeout() {
+    let origin = http_server(Some(H2_AND_H1));
+    let target = format!("https://127.0.0.1:{}/", origin.port());
+    let plain_hung = hung_proxy(false);
+    let tls_hung = hung_proxy(true);
+
+    for proxy_url in [
+        format!("http://{plain_hung}"),
+        format!("socks5://{plain_hung}"),
+        format!("https://{tls_hung}"),
+    ] {
+        let started = std::time::Instant::now();
+        let run = httpstat(&[
+            "--json",
+            "--connect-timeout",
+            "300ms",
+            "--proxy",
+            &proxy_url,
+            &target,
+        ]);
+        let elapsed = started.elapsed();
+        let stat = run.json();
+        assert_eq!(run.code, 5, "{proxy_url}: {}", run.stdout);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "{proxy_url} took {elapsed:?}"
+        );
+        assert!(
+            is_duration(&stat["timing"]["proxy_connect_us"]),
+            "{proxy_url}: {}",
+            run.stdout
+        );
+        assert!(
+            stat["timing"].get("proxy_handshake_us").is_none(),
+            "{proxy_url}: {}",
+            run.stdout
+        );
+        assert!(
+            stat["timing"]["tcp_connect_us"].is_null(),
+            "{proxy_url}: {}",
+            run.stdout
+        );
+    }
+}
+
+#[test]
+fn proxy_honors_bind_address() {
+    let proxy = connect_proxy(false);
+    let origin = http_server(Some(H2_AND_H1));
+    let proxy_url = format!("http://{}", proxy.addr);
+    let target = format!("https://127.0.0.1:{}/", origin.port());
+
+    let run = httpstat(&[
+        "--json",
+        "--bind",
+        "127.0.0.1",
+        "--proxy",
+        &proxy_url,
+        &target,
+    ]);
+    let stat = run.json();
+    assert_eq!(run.code, 0, "{}", run.stdout);
+    assert_eq!(stat["status"], 200);
+    assert_eq!(proxy.tunnels(), 1);
+
+    let run = httpstat(&["--json", "--bind", "::1", "--proxy", &proxy_url, &target]);
+    let stat = run.json();
+    assert_eq!(run.code, 3, "{}", run.stdout);
+    assert!(
+        error_of(&stat).contains("no address matches --bind"),
+        "{}",
+        run.stdout
+    );
+    assert!(stat["timing"]["dns_lookup_us"].is_null());
+}
+
 // ---- DoH / DoT ----
 
 /// Resolve [`RESOLVABLE`] through `dns_server` and fetch `/` from `origin`.

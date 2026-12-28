@@ -567,6 +567,33 @@ pub fn socks5_proxy() -> Proxy {
     Proxy { addr, tunnels }
 }
 
+/// A proxy listener that accepts connections (optionally completing TLS) and
+/// holds them open without replying, so handshake timeouts can be exercised.
+pub fn hung_proxy(tls: bool) -> SocketAddr {
+    let (listener, addr) = bind();
+    let acceptor = tls.then(|| TlsAcceptor::from(ca().server_config(&["http/1.1"])));
+    runtime().spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                match acceptor {
+                    Some(acceptor) => {
+                        if let Ok(tls_stream) = acceptor.accept(stream).await {
+                            let _keep = tls_stream;
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                        }
+                    }
+                    None => {
+                        let _keep = stream;
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
 /// Answer a DNS query: an A record of 127.0.0.1 for names under
 /// [`RESOLVABLE`], no AAAA record for them, and NXDOMAIN for anything else.
 fn dns_answer(query: &[u8]) -> Vec<u8> {

@@ -300,6 +300,94 @@ pub(crate) fn capture_quic_certs(conn: &quinn::Connection, stat: &mut HttpStat) 
     }
 }
 
+struct ParsedDnsServers {
+    plain: Option<ResolverConfig>,
+    #[cfg(feature = "doh")]
+    secure: Option<SecureDns>,
+}
+
+fn parse_dns_servers(dns_servers: Option<&[String]>) -> Result<ParsedDnsServers> {
+    let mut server_config: Option<ResolverConfig> = None;
+    let mut plain_ips: Vec<IpAddr> = vec![];
+    if let Some(dns_servers) = dns_servers {
+        for server in dns_servers {
+            match server.as_str() {
+                "google" => {
+                    server_config = Some(ResolverConfig::udp_and_tcp(&GOOGLE));
+                    plain_ips.clear();
+                    break;
+                }
+                "cloudflare" => {
+                    server_config = Some(ResolverConfig::udp_and_tcp(&CLOUDFLARE));
+                    plain_ips.clear();
+                    break;
+                }
+                "quad9" => {
+                    server_config = Some(ResolverConfig::udp_and_tcp(&QUAD9));
+                    plain_ips.clear();
+                    break;
+                }
+                _ => {
+                    #[cfg(feature = "doh")]
+                    {
+                        if let Some(dns) = SecureDns::parse(server) {
+                            return Ok(ParsedDnsServers {
+                                plain: None,
+                                secure: Some(dns),
+                            });
+                        }
+                        // Written as a DoH/DoT URL but not usable as one:
+                        // do not fall back to another resolver silently.
+                        if SecureDns::is_url(server).is_some() {
+                            return Err(Error::Common {
+                                category: "dns".to_string(),
+                                message: format!("invalid dns server {server}"),
+                            });
+                        }
+                    }
+                    if let Ok(addr) = server.parse::<IpAddr>() {
+                        plain_ips.push(addr);
+                    }
+                }
+            }
+        }
+        if !plain_ips.is_empty() && server_config.is_none() {
+            let servers: Vec<NameServerConfig> = plain_ips
+                .into_iter()
+                .map(NameServerConfig::udp_and_tcp)
+                .collect();
+            server_config = Some(ResolverConfig::from_parts(None, vec![], servers));
+        }
+    }
+    Ok(ParsedDnsServers {
+        plain: server_config,
+        #[cfg(feature = "doh")]
+        secure: None,
+    })
+}
+
+fn build_tokio_resolver(
+    server_config: Option<ResolverConfig>,
+    ip_version: Option<i32>,
+) -> Result<TokioResolver> {
+    let provider = TokioRuntimeProvider::default();
+    let mut builder = if let Some(config) = server_config {
+        TokioResolver::builder_with_config(config, provider)
+    } else {
+        TokioResolver::builder(provider).map_err(|e| Error::Resolve { source: e })?
+    };
+
+    if let Some(ip_version) = ip_version {
+        match ip_version {
+            4 => builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4Only,
+            6 => builder.options_mut().ip_strategy = LookupIpStrategy::Ipv6Only,
+            _ => {}
+        }
+    }
+
+    builder.build().map_err(|e| Error::Resolve { source: e })
+}
+
 // Perform DNS resolution
 pub(crate) async fn dns_resolve(req: &HttpRequest, stat: &mut HttpStat) -> Result<Resolved> {
     let host = req
@@ -360,91 +448,101 @@ pub(crate) async fn dns_resolve(req: &HttpRequest, stat: &mut HttpStat) -> Resul
     // A real resolver runs from here on.
     stat.dns_attempted = true;
 
-    let mut server_config: Option<ResolverConfig> = None;
-    #[cfg(feature = "doh")]
-    let mut secure: Option<SecureDns> = None;
-    if let Some(dns_servers) = &req.dns_servers {
-        let mut plain_ips: Vec<IpAddr> = vec![];
-        for server in dns_servers {
-            match server.as_str() {
-                "google" => {
-                    server_config = Some(ResolverConfig::udp_and_tcp(&GOOGLE));
-                    plain_ips.clear();
-                    break;
-                }
-                "cloudflare" => {
-                    server_config = Some(ResolverConfig::udp_and_tcp(&CLOUDFLARE));
-                    plain_ips.clear();
-                    break;
-                }
-                "quad9" => {
-                    server_config = Some(ResolverConfig::udp_and_tcp(&QUAD9));
-                    plain_ips.clear();
-                    break;
-                }
-                _ => {
-                    #[cfg(feature = "doh")]
-                    {
-                        if let Some(dns) = SecureDns::parse(server) {
-                            secure = Some(dns);
-                            plain_ips.clear();
-                            break;
-                        }
-                        // Written as a DoH/DoT URL but not usable as one:
-                        // do not fall back to another resolver silently.
-                        if SecureDns::is_url(server).is_some() {
-                            return Err(Error::Common {
-                                category: "dns".to_string(),
-                                message: format!("invalid dns server {server}"),
-                            });
-                        }
-                    }
-                    if let Ok(addr) = server.parse::<IpAddr>() {
-                        plain_ips.push(addr);
-                    }
-                }
-            }
-        }
-        if !plain_ips.is_empty() && server_config.is_none() {
-            #[cfg(feature = "doh")]
-            let preset_chosen = secure.is_some();
-            #[cfg(not(feature = "doh"))]
-            let preset_chosen = false;
-            if !preset_chosen {
-                let servers: Vec<NameServerConfig> = plain_ips
-                    .into_iter()
-                    .map(NameServerConfig::udp_and_tcp)
-                    .collect();
-                server_config = Some(ResolverConfig::from_parts(None, vec![], servers));
-            }
-        }
-    }
-
     let dns_timeout = req.dns_limit();
-
+    let parsed = parse_dns_servers(req.dns_servers.as_deref())?;
     #[cfg(feature = "doh")]
-    if let Some(dns) = secure {
+    if let Some(dns) = parsed.secure {
         return resolve_secure(req, stat, host, lookup_host, port, dns, dns_timeout).await;
     }
 
-    let provider = TokioRuntimeProvider::default();
-    let mut builder = if let Some(config) = server_config {
-        TokioResolver::builder_with_config(config, provider)
-    } else {
-        TokioResolver::builder(provider).map_err(|e| Error::Resolve { source: e })?
-    };
+    let resolver = build_tokio_resolver(parsed.plain, req.ip_version)?;
+    let (ips, until) = resolve_with_tokio(&resolver, &lookup_host, dns_timeout, stat).await?;
+    finish_lookup(req, stat, host, lookup_host, port, ips, until)
+}
 
-    if let Some(ip_version) = req.ip_version {
-        match ip_version {
-            4 => builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4Only,
-            6 => builder.options_mut().ip_strategy = LookupIpStrategy::Ipv6Only,
-            _ => {}
+fn filter_proxy_addrs(
+    addrs: Vec<SocketAddr>,
+    bind_addr: Option<IpAddr>,
+) -> Result<Vec<SocketAddr>> {
+    let filtered = filter_bind(addrs, bind_addr);
+    if filtered.is_empty() {
+        Err(Error::Common {
+            category: "tcp".to_string(),
+            message: "no address matches --bind".to_string(),
+        })
+    } else {
+        Ok(filtered)
+    }
+}
+
+/// Resolve a proxy host without touching `stat.dns_attempted` or
+/// `stat.dns_lookup` (those belong strictly to origin resolution).
+pub(crate) async fn resolve_proxy(
+    req: &HttpRequest,
+    host: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return filter_proxy_addrs(vec![SocketAddr::new(ip, port)], req.bind_addr);
+    }
+
+    let servers = cache_servers(req);
+    let ip_version = req.ip_version.unwrap_or(0);
+    if let Some(cache) = &req.dns_cache {
+        if let Some(addrs) = cache.get(host, port, &servers, ip_version) {
+            return filter_proxy_addrs(addrs, req.bind_addr);
         }
     }
 
-    let resolver = builder.build().map_err(|e| Error::Resolve { source: e })?;
-    let (ips, until) = resolve_with_tokio(&resolver, &lookup_host, dns_timeout, stat).await?;
-    finish_lookup(req, stat, host, lookup_host, port, ips, until)
+    let parsed = parse_dns_servers(req.dns_servers.as_deref())?;
+    let resolver = build_tokio_resolver(parsed.plain, req.ip_version)?;
+    resolve_proxy_with_resolver(req, host, port, &resolver).await
+}
+
+async fn resolve_proxy_with_resolver(
+    req: &HttpRequest,
+    host: &str,
+    port: u16,
+    resolver: &TokioResolver,
+) -> Result<Vec<SocketAddr>> {
+    let (ips, valid_until) = lookup_with_tokio(resolver, host, req.dns_limit()).await?;
+    if ips.is_empty() {
+        return Err(Error::Common {
+            category: "tcp".to_string(),
+            message: "proxy dns lookup failed".to_string(),
+        });
+    }
+    let addrs: Vec<SocketAddr> = ips
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect();
+    let addrs = happy::interleave(addrs);
+    if let Some(cache) = &req.dns_cache {
+        let floor = Instant::now() + Duration::from_secs(1);
+        cache.put(
+            host,
+            port,
+            &cache_servers(req),
+            req.ip_version.unwrap_or(0),
+            addrs.clone(),
+            valid_until.max(floor),
+        );
+    }
+    filter_proxy_addrs(addrs, req.bind_addr)
+}
+
+async fn lookup_with_tokio(
+    resolver: &TokioResolver,
+    lookup_host: &str,
+    dns_timeout: Duration,
+) -> Result<(Vec<IpAddr>, Instant)> {
+    let lookup = timeout(dns_timeout, resolver.lookup_ip(lookup_host))
+        .await
+        .map_err(|e| Error::Timeout { source: e })?
+        .map_err(|e| Error::Resolve { source: e })?;
+    let until = lookup.valid_until();
+    let ips: Vec<IpAddr> = lookup.iter().collect();
+    Ok((ips, until))
 }
 
 async fn resolve_with_tokio(
@@ -454,14 +552,9 @@ async fn resolve_with_tokio(
     stat: &mut HttpStat,
 ) -> Result<(Vec<IpAddr>, Instant)> {
     let dns_start = Instant::now();
-    let lookup = timeout(dns_timeout, resolver.lookup_ip(lookup_host))
-        .await
-        .map_err(|e| Error::Timeout { source: e })?
-        .map_err(|e| Error::Resolve { source: e })?;
+    let result = lookup_with_tokio(resolver, lookup_host, dns_timeout).await?;
     stat.dns_lookup = Some(dns_start.elapsed());
-    let until = lookup.valid_until();
-    let ips: Vec<IpAddr> = lookup.iter().collect();
-    Ok((ips, until))
+    Ok(result)
 }
 
 #[cfg(feature = "doh")]
@@ -1845,5 +1938,199 @@ mod tests {
 
         server.abort();
         endpoint.close(0u32.into(), b"done");
+    }
+
+    #[tokio::test]
+    async fn resolve_proxy_handles_ip_literals_cache_and_bind_filter() {
+        let base = req("http://example.com/");
+        let addrs = resolve_proxy(&base, "127.0.0.1", 8080)
+            .await
+            .expect("ipv4 proxy");
+        assert_eq!(addrs, vec!["127.0.0.1:8080".parse().unwrap()]);
+
+        let mut v4_bind = req("http://example.com/");
+        v4_bind.bind_addr = Some(IpAddr::from([127, 0, 0, 1]));
+        assert_eq!(
+            resolve_proxy(&v4_bind, "127.0.0.1", 8080).await.unwrap(),
+            vec!["127.0.0.1:8080".parse().unwrap()]
+        );
+
+        let mut v6_bind = req("http://example.com/");
+        v6_bind.bind_addr = Some("::1".parse().unwrap());
+        let err = resolve_proxy(&v6_bind, "127.0.0.1", 8080)
+            .await
+            .unwrap_err();
+        let stat = HttpStat {
+            error: Some(err.to_string()),
+            ..Default::default()
+        };
+        assert_eq!(stat.exit_code(), 3);
+
+        let cache = Arc::new(crate::DnsCache::new());
+        let v4_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let v6_addr: SocketAddr = "[::1]:8080".parse().unwrap();
+        cache.put(
+            "proxy.test",
+            8080,
+            "",
+            0,
+            vec![v4_addr, v6_addr],
+            Instant::now() + Duration::from_secs(30),
+        );
+        v4_bind.dns_cache = Some(cache.clone());
+        assert_eq!(
+            resolve_proxy(&v4_bind, "proxy.test", 8080).await.unwrap(),
+            vec![v4_addr]
+        );
+        v6_bind.dns_cache = Some(cache);
+        assert_eq!(
+            resolve_proxy(&v6_bind, "proxy.test", 8080).await.unwrap(),
+            vec![v6_addr]
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_proxy_hostname_lookup_populates_cache_and_maps_errors() {
+        use hickory_resolver::config::ConnectionConfig;
+
+        for servers in [
+            vec!["google".to_string()],
+            vec!["cloudflare".to_string()],
+            vec!["quad9".to_string()],
+            vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
+        ] {
+            let parsed = parse_dns_servers(Some(&servers)).expect("parse dns servers");
+            assert!(parsed.plain.is_some());
+            assert!(build_tokio_resolver(parsed.plain, Some(4)).is_ok());
+        }
+
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind udp dns");
+        let udp_addr = socket.local_addr().expect("udp dns addr");
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+                let answer = dns_answer_for_test(&buf[..len]);
+                let _ = socket.send_to(&answer, peer).await;
+            }
+        });
+
+        let mut conn = ConnectionConfig::udp();
+        conn.port = udp_addr.port();
+        let ns = NameServerConfig::new(udp_addr.ip(), true, vec![conn]);
+        let config = ResolverConfig::from_parts(None, vec![], vec![ns]);
+        let resolver = build_tokio_resolver(Some(config), Some(4)).expect("build proxy resolver");
+
+        let cache = Arc::new(crate::DnsCache::new());
+        let mut r = req("https://example.com/");
+        r.dns_servers = Some(vec!["1.1.1.1".to_string()]);
+        r.dns_cache = Some(cache.clone());
+        let stat = HttpStat::default();
+
+        let addrs = resolve_proxy_with_resolver(&r, "proxy.origin.test", 8080, &resolver)
+            .await
+            .expect("proxy hostname lookup");
+        assert_eq!(addrs, vec!["127.0.0.1:8080".parse().unwrap()]);
+        assert!(!stat.dns_attempted);
+        assert!(stat.dns_lookup.is_none());
+
+        // The lookup populated `dns_cache`, so `resolve_proxy` serves from
+        // cache even after the upstream UDP DNS socket stops.
+        server.abort();
+        assert_eq!(
+            resolve_proxy(&r, "proxy.origin.test", 8080)
+                .await
+                .expect("cached proxy lookup"),
+            vec!["127.0.0.1:8080".parse().unwrap()]
+        );
+
+        let mut v6_bind = r.clone();
+        v6_bind.bind_addr = Some("::1".parse().unwrap());
+        let bind_err = resolve_proxy_with_resolver(&v6_bind, "proxy.origin.test", 8080, &resolver)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            HttpStat {
+                error: Some(bind_err.to_string()),
+                ..Default::default()
+            }
+            .exit_code(),
+            3
+        );
+
+        // Unresolvable proxy hostname exits with code 3 (not DNS code 2) when
+        // `stat.dns_attempted` is false.
+        let silent_socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent udp dns");
+        let silent_addr = silent_socket.local_addr().expect("silent udp dns addr");
+        let nx_socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind nx udp dns");
+        let nx_addr = nx_socket.local_addr().expect("nx udp dns addr");
+        let nx_server = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, peer)) = nx_socket.recv_from(&mut buf).await {
+                let answer = dns_answer_for_test(&buf[..len]);
+                let _ = nx_socket.send_to(&answer, peer).await;
+            }
+        });
+        let mut nx_conn = ConnectionConfig::udp();
+        nx_conn.port = nx_addr.port();
+        let nx_resolver = build_tokio_resolver(
+            Some(ResolverConfig::from_parts(
+                None,
+                vec![],
+                vec![NameServerConfig::new(nx_addr.ip(), true, vec![nx_conn])],
+            )),
+            Some(4),
+        )
+        .expect("build nx resolver");
+        let nx_err = resolve_proxy_with_resolver(&r, "missing.test", 8080, &nx_resolver)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            HttpStat {
+                error: Some(nx_err.to_string()),
+                ..Default::default()
+            }
+            .exit_code(),
+            3
+        );
+        nx_server.abort();
+
+        // Proxy DNS timeout exits with code 5.
+        let mut silent_conn = ConnectionConfig::udp();
+        silent_conn.port = silent_addr.port();
+        let silent_resolver = build_tokio_resolver(
+            Some(ResolverConfig::from_parts(
+                None,
+                vec![],
+                vec![NameServerConfig::new(
+                    silent_addr.ip(),
+                    true,
+                    vec![silent_conn],
+                )],
+            )),
+            Some(4),
+        )
+        .expect("build silent resolver");
+        let mut timed_req = r;
+        timed_req.dns_timeout = Some(Duration::from_millis(100));
+        let timeout_err =
+            resolve_proxy_with_resolver(&timed_req, "slow.test", 8080, &silent_resolver)
+                .await
+                .unwrap_err();
+        drop(silent_socket);
+        assert_eq!(
+            HttpStat {
+                error: Some(timeout_err.to_string()),
+                ..Default::default()
+            }
+            .exit_code(),
+            5,
+            "unexpected err: {timeout_err}"
+        );
     }
 }
