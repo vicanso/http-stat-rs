@@ -342,10 +342,10 @@ fn punycode_host(url: &str) -> Result<Cow<'_, str>> {
     )))
 }
 
-impl TryFrom<&str> for HttpRequest {
-    type Error = Error;
+impl FromStr for HttpRequest {
+    type Err = Error;
 
-    fn try_from(url: &str) -> Result<Self> {
+    fn from_str(url: &str) -> Result<Self> {
         let prefixes = ["http://", "https://", "grpc://", "grpcs://"];
 
         let value = if prefixes.iter().any(|prefix| url.starts_with(prefix)) {
@@ -361,6 +361,14 @@ impl TryFrom<&str> for HttpRequest {
             alpn_protocols: vec![ALPN_HTTP2.to_string(), ALPN_HTTP1.to_string()],
             ..Default::default()
         })
+    }
+}
+
+impl TryFrom<&str> for HttpRequest {
+    type Error = Error;
+
+    fn try_from(url: &str) -> Result<Self> {
+        Self::from_str(url)
     }
 }
 
@@ -459,6 +467,24 @@ mod tests {
                 .scheme_str(),
             Some("grpc")
         );
+    }
+
+    #[test]
+    fn from_str_parses_urls_and_punycode() {
+        let req = "example.com".parse::<HttpRequest>().unwrap();
+        assert_eq!(req.uri.scheme_str(), Some("http"));
+        assert_eq!(
+            req.alpn_protocols,
+            vec![ALPN_HTTP2.to_string(), ALPN_HTTP1.to_string()]
+        );
+
+        let idn = "https://münchen.de/path".parse::<HttpRequest>().unwrap();
+        assert_eq!(idn.uri.host(), Some("xn--mnchen-3ya.de"));
+
+        assert!(matches!(
+            "http://\u{301}abc.com/".parse::<HttpRequest>(),
+            Err(Error::Common { .. })
+        ));
     }
 
     // ---- get_port ----
