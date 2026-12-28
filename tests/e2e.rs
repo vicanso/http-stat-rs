@@ -342,6 +342,83 @@ fn http1_upload_time_is_reported_as_request_send() {
 }
 
 #[test]
+fn http2_and_https_http1_upload_times_are_reported_as_request_send() {
+    let origin = http_server(Some(H2_AND_H1));
+    let base_url = format!("https://127.0.0.1:{}", origin.port());
+
+    // Bodyless HTTP/2 GET still reports request_send_us via is_end_stream().
+    let run = httpstat(&["--json", "--http2", &format!("{base_url}/")]);
+    let stat = run.json();
+    assert_eq!(run.code, 0, "{}", run.stdout);
+    assert_eq!(stat["alpn"], "h2");
+    assert!(is_duration(&stat["timing"]["request_send_us"]));
+
+    let floor = UPLOAD_DELAY.as_micros() as u64 * 3 / 4;
+
+    // 4 MiB exceeds HTTP/2's initial 64 KiB flow-control window, so h2
+    // paces TrackedBody chunks until the server starts reading.
+    let h2_upload = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("h2-upload-{}.bin", std::process::id()));
+    std::fs::write(&h2_upload, vec![0u8; 4 * 1024 * 1024]).expect("h2 upload file");
+    let run = httpstat(&[
+        "--json",
+        "--http2",
+        "-d",
+        &format!("@{}", h2_upload.display()),
+        &format!("{base_url}/slow-upload"),
+    ]);
+    let _ = std::fs::remove_file(&h2_upload);
+    let stat = run.json();
+    assert_eq!(run.code, 0, "{}", run.stdout);
+    assert_eq!(stat["alpn"], "h2");
+    let request_send = stat["timing"]["request_send_us"].as_u64().unwrap_or(0);
+    let server_processing = stat["timing"]["server_processing_us"].as_u64().unwrap_or(0);
+    assert!(request_send >= floor, "h2 request_send {request_send}us");
+    assert!(
+        server_processing < floor,
+        "h2 server_processing {server_processing}us"
+    );
+
+    // Over HTTPS HTTP/1.1, WriteClock below TlsStream tracks ciphertext
+    // writes into the socket buffers.
+    let h1_upload = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("h1s-upload-{}.bin", std::process::id()));
+    std::fs::write(&h1_upload, vec![0u8; 32 * 1024 * 1024]).expect("h1s upload file");
+    let run = httpstat(&[
+        "--json",
+        "--http1",
+        "-d",
+        &format!("@{}", h1_upload.display()),
+        &format!("{base_url}/slow-upload"),
+    ]);
+    let _ = std::fs::remove_file(&h1_upload);
+    let stat = run.json();
+    assert_eq!(run.code, 0, "{}", run.stdout);
+    assert_eq!(stat["alpn"], "http/1.1");
+    let request_send = stat["timing"]["request_send_us"].as_u64().unwrap_or(0);
+    let server_processing = stat["timing"]["server_processing_us"].as_u64().unwrap_or(0);
+    assert!(request_send >= floor, "h1s request_send {request_send}us");
+    assert!(
+        server_processing < floor,
+        "h1s server_processing {server_processing}us"
+    );
+
+    // Keep-alive HTTP/1.1 connection reuse arms and resets WriteClock per request.
+    let run = httpstat(&[
+        "--json",
+        "--http1",
+        "-K",
+        "-n",
+        "2",
+        &format!("{base_url}/"),
+    ]);
+    let summary = run.json();
+    assert_eq!(run.code, 0, "{}", run.stdout);
+    assert_eq!(summary["success"], 2);
+    assert!(is_duration(&summary["timing"]["request_send"]["p50_us"]));
+}
+
+#[test]
 fn decoded_body_is_capped_by_max_filesize() {
     let origin = http_server(None);
     let url = format!("http://{origin}/bomb");

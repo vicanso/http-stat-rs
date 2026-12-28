@@ -38,6 +38,7 @@ use hyper_util::rt::TokioExecutor;
 use hyper_util::rt::TokioIo;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -117,11 +118,17 @@ pub(crate) type OriginIo = Box<dyn Io>;
 /// nothing but the request is written while the response is awaited, so the
 /// last write is the end of the request. HTTP/2 also writes SETTINGS and
 /// WINDOW_UPDATE frames in that window, which is why it keeps using the body.
+#[derive(Default)]
+struct WriteClockInner {
+    last: std::sync::Mutex<Option<Instant>>,
+    enabled: AtomicBool,
+}
+
 #[derive(Clone, Default)]
-struct WriteClock(Arc<std::sync::Mutex<Option<Instant>>>);
+struct WriteClock(Arc<WriteClockInner>);
 
 impl WriteClock {
-    /// Wrap `io` so that its writes are timed.
+    /// Wrap `io` so that its writes can be timed once armed.
     fn track(io: OriginIo) -> (OriginIo, Self) {
         let written = Self::default();
         let io = ClockedIo {
@@ -131,14 +138,22 @@ impl WriteClock {
         (Box::new(io), written)
     }
 
+    fn arm(&self) {
+        self.0.enabled.store(false, Ordering::Release);
+        if let Ok(mut last) = self.0.last.lock() {
+            *last = None;
+        }
+        self.0.enabled.store(true, Ordering::Release);
+    }
+
     fn mark(&self) {
-        if let Ok(mut last) = self.0.lock() {
+        if let Ok(mut last) = self.0.last.lock() {
             *last = Some(Instant::now());
         }
     }
 
     fn last(&self) -> Option<Instant> {
-        self.0.lock().ok().and_then(|last| *last)
+        self.0.last.lock().ok().and_then(|last| *last)
     }
 }
 
@@ -165,7 +180,9 @@ impl AsyncWrite for ClockedIo {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let written = Pin::new(&mut this.io).poll_write(cx, buf);
-        if matches!(written, Poll::Ready(Ok(n)) if n > 0) {
+        if matches!(written, Poll::Ready(Ok(n)) if n > 0)
+            && this.written.0.enabled.load(Ordering::Acquire)
+        {
             this.written.mark();
         }
         written
@@ -178,7 +195,9 @@ impl AsyncWrite for ClockedIo {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let written = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
-        if matches!(written, Poll::Ready(Ok(n)) if n > 0) {
+        if matches!(written, Poll::Ready(Ok(n)) if n > 0)
+            && this.written.0.enabled.load(Ordering::Acquire)
+        {
             this.written.mark();
         }
         written
@@ -200,7 +219,7 @@ impl AsyncWrite for ClockedIo {
 
 /// Request body that records the `Instant` at which hyper finished consuming it.
 pub(crate) struct TrackedBody {
-    data: Option<Bytes>,
+    data: Bytes,
     done: Arc<OnceLock<Instant>>,
 }
 
@@ -209,7 +228,7 @@ impl TrackedBody {
         let done = Arc::new(OnceLock::new());
         (
             Self {
-                data: Some(data),
+                data,
                 done: done.clone(),
             },
             done,
@@ -225,24 +244,30 @@ impl Body for TrackedBody {
         self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        const CHUNK_SIZE: usize = 16 * 1024;
         let this = self.get_mut();
-        if let Some(bytes) = this.data.take() {
-            Poll::Ready(Some(Ok(Frame::data(bytes))))
-        } else {
+        if this.data.is_empty() {
             let _ = this.done.set(Instant::now());
-            Poll::Ready(None)
+            return Poll::Ready(None);
         }
+        let chunk = this.data.split_to(this.data.len().min(CHUNK_SIZE));
+        if this.data.is_empty() {
+            let _ = this.done.set(Instant::now());
+        }
+        Poll::Ready(Some(Ok(Frame::data(chunk))))
     }
 
     fn is_end_stream(&self) -> bool {
-        false
+        if self.data.is_empty() {
+            let _ = self.done.set(Instant::now());
+            true
+        } else {
+            false
+        }
     }
 
     fn size_hint(&self) -> SizeHint {
-        match &self.data {
-            Some(b) => SizeHint::with_exact(b.len() as u64),
-            None => SizeHint::with_exact(0),
-        }
+        SizeHint::with_exact(self.data.len() as u64)
     }
 }
 
@@ -424,11 +449,11 @@ fn ensure_crypto_provider() {
 async fn send_http1_request(
     req: Request<TrackedBody>,
     stream: OriginIo,
+    written: &WriteClock,
     request_timeout: Duration,
     tx: oneshot::Sender<String>,
     stat: &mut HttpStat,
 ) -> Result<Response<Incoming>> {
-    let (stream, written) = WriteClock::track(stream);
     let (mut sender, conn) = timeout(
         request_timeout,
         hyper::client::conn::http1::handshake(TokioIo::new(stream)),
@@ -443,6 +468,7 @@ async fn send_http1_request(
         }
     });
 
+    written.arm();
     let send_start = Instant::now();
     let resp = timeout(request_timeout, sender.send_request(req))
         .await
@@ -825,9 +851,12 @@ async fn http1_2_request(mut http_req: HttpRequest) -> HttpStat {
         http_req.use_absolute_uri = true;
     }
     let (tx, mut rx) = oneshot::channel();
+    // Wrap the raw transport below TLS so HTTP/1.1 times ciphertext writes to
+    // the socket; HTTP/2 leaves the clock disabled for zero overhead.
+    let (stream, written) = WriteClock::track(Box::new(ready.io));
     let resp = if is_https {
         let (tls_stream, is_http2) =
-            match tls_handshake(ready.host, ready.io, &http_req, &mut stat).await {
+            match tls_handshake(ready.host, stream, &http_req, &mut stat).await {
                 Ok(v) => v,
                 Err(e) => return finish_with_error(stat, e, start),
             };
@@ -859,6 +888,7 @@ async fn http1_2_request(mut http_req: HttpRequest) -> HttpStat {
             match send_http1_request(
                 req,
                 Box::new(tls_stream),
+                &written,
                 phase_timeout(&http_req),
                 tx,
                 &mut stat,
@@ -875,16 +905,7 @@ async fn http1_2_request(mut http_req: HttpRequest) -> HttpStat {
             Err(e) => return finish_with_error(stat, e, start),
         };
         stat.request_headers = req.headers().clone();
-        match send_http2_request(
-            req,
-            done,
-            Box::new(ready.io),
-            phase_timeout(&http_req),
-            tx,
-            &mut stat,
-        )
-        .await
-        {
+        match send_http2_request(req, done, stream, phase_timeout(&http_req), tx, &mut stat).await {
             Ok(resp) => resp,
             Err(e) => return finish_with_error(stat, e, start),
         }
@@ -896,7 +917,8 @@ async fn http1_2_request(mut http_req: HttpRequest) -> HttpStat {
         stat.request_headers = req.headers().clone();
         match send_http1_request(
             req,
-            Box::new(ready.io),
+            stream,
+            &written,
             phase_timeout(&http_req),
             tx,
             &mut stat,
@@ -994,12 +1016,12 @@ impl HttpConnection {
 
 async fn establish_http1(
     stream: OriginIo,
+    written: WriteClock,
     handshake_timeout: Duration,
     mut stat: HttpStat,
     tcp_probe: Option<crate::tcp_info::TcpInfoProbe>,
     start: Instant,
 ) -> (HttpStat, Option<HttpConnection>) {
-    let (stream, written) = WriteClock::track(stream);
     match timeout(
         handshake_timeout,
         hyper::client::conn::http1::handshake(TokioIo::new(stream)),
@@ -1152,12 +1174,13 @@ pub async fn connect(http_req: &HttpRequest) -> (HttpStat, Option<HttpConnection
         Err(e) => return (finish_with_error(stat, e, start), None),
     };
     let handshake_timeout = phase_timeout(http_req);
+    let (stream, written) = WriteClock::track(Box::new(ready.io));
     if is_https {
-        let (tls_stream, is_h2) =
-            match tls_handshake(ready.host, ready.io, http_req, &mut stat).await {
-                Ok(r) => r,
-                Err(e) => return (finish_with_error(stat, e, start), None),
-            };
+        let (tls_stream, is_h2) = match tls_handshake(ready.host, stream, http_req, &mut stat).await
+        {
+            Ok(r) => r,
+            Err(e) => return (finish_with_error(stat, e, start), None),
+        };
         if is_h2 {
             establish_http2(
                 Box::new(tls_stream),
@@ -1170,6 +1193,7 @@ pub async fn connect(http_req: &HttpRequest) -> (HttpStat, Option<HttpConnection
         } else {
             establish_http1(
                 Box::new(tls_stream),
+                written,
                 handshake_timeout,
                 stat,
                 ready.probe,
@@ -1178,23 +1202,9 @@ pub async fn connect(http_req: &HttpRequest) -> (HttpStat, Option<HttpConnection
             .await
         }
     } else if http_req.h2_prior_knowledge {
-        establish_http2(
-            Box::new(ready.io),
-            handshake_timeout,
-            stat,
-            ready.probe,
-            start,
-        )
-        .await
+        establish_http2(stream, handshake_timeout, stat, ready.probe, start).await
     } else {
-        establish_http1(
-            Box::new(ready.io),
-            handshake_timeout,
-            stat,
-            ready.probe,
-            start,
-        )
-        .await
+        establish_http1(stream, written, handshake_timeout, stat, ready.probe, start).await
     }
 }
 
@@ -1243,6 +1253,7 @@ async fn exchange_h1(
         Err(e) => return finish_with_error(stat, e, start),
     };
     stat.request_headers = req.headers().clone();
+    written.arm();
     let send_start = Instant::now();
     let resp = timeout(phase_timeout(http_req), sender.send_request(req)).await;
     let resp = match resp {
@@ -1353,5 +1364,106 @@ impl HttpWorker {
                 exchange_h3(send, conn, http_req, stat, start, false, None).await
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::poll_fn;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn tracked_body_empty_marks_end_stream_and_sets_done() {
+        let (body, done) = TrackedBody::new(Bytes::new());
+        assert_eq!(body.size_hint().exact(), Some(0));
+        assert!(done.get().is_none());
+        assert!(body.is_end_stream());
+        assert!(done.get().is_some());
+
+        let (mut body2, done2) = TrackedBody::new(Bytes::new());
+        let frame = poll_fn(|cx| Pin::new(&mut body2).poll_frame(cx)).await;
+        assert!(frame.is_none());
+        assert!(done2.get().is_some());
+    }
+
+    #[tokio::test]
+    async fn tracked_body_chunks_large_payload_and_sets_done_on_final_chunk() {
+        const CHUNK: usize = 16 * 1024;
+        let payload = Bytes::from(vec![b'x'; CHUNK * 2 + 321]);
+        let (mut body, done) = TrackedBody::new(payload);
+        assert!(!body.is_end_stream());
+        assert!(done.get().is_none());
+        assert_eq!(body.size_hint().exact(), Some((CHUNK * 2 + 321) as u64));
+
+        let f1 = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f1.into_data().unwrap().len(), CHUNK);
+        assert!(done.get().is_none());
+        assert!(!body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some((CHUNK + 321) as u64));
+
+        let f2 = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f2.into_data().unwrap().len(), CHUNK);
+        assert!(done.get().is_none());
+        assert_eq!(body.size_hint().exact(), Some(321));
+
+        let f3 = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f3.into_data().unwrap().len(), 321);
+        assert!(done.get().is_some());
+        assert!(body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(0));
+
+        assert!(poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn write_clock_ignores_disabled_and_clears_on_arm() {
+        let (client, mut server) = tokio::io::duplex(256);
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            while let Ok(n) = tokio::io::AsyncReadExt::read(&mut server, &mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        let (mut io, clock) = WriteClock::track(Box::new(client));
+        io.write_all(b"handshake").await.unwrap();
+        assert!(clock.last().is_none());
+
+        clock.arm();
+        io.flush().await.unwrap();
+        assert!(clock.last().is_none());
+        assert_eq!(io.write(&[]).await.unwrap(), 0);
+        assert!(clock.last().is_none());
+
+        io.write_all(b"request1").await.unwrap();
+        let t1 = clock.last().expect("write recorded when armed");
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let written = io
+            .write_vectored(&[io::IoSlice::new(b"tail")])
+            .await
+            .unwrap();
+        assert_eq!(written, 4);
+        let t2 = clock.last().expect("vectored write recorded when armed");
+        assert!(t2 >= t1);
+
+        clock.arm();
+        assert!(clock.last().is_none());
+
+        reader.abort();
     }
 }
