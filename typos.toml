@@ -1,3 +1,6 @@
+[files]
+extend-exclude = ["CHANGELOG.md"]
+
 [default.extend-words]
 # libc `msghdr.msg_controllen`. Not a misspelling of "controller".
 controllen = "controllen"
